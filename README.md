@@ -69,7 +69,22 @@ healthcheck:
 
 ### Obtaining the Pinned KMS Root CA
 
-Fetch the KMS root CA certificate once from your Phala Cloud / dstack KMS (`phala kms <name>` or KMS `GET /prpc/KMS.GetMeta` -> `ca_cert`), verify its SPKI fingerprint against your KMS contract, and embed the PEM into your measured Docker Compose `configs:`.
+Every dstack KMS exposes its Root CA publicly (no API key required) via `GET /prpc/GetMeta?json`, and Ethereum/Base KMS contracts publish the exact root `SubjectPublicKeyInfo` (`caPubkey`) on-chain via `kmsInfo()`:
+
+```bash
+# 1. Fetch the Root CA PEM directly from a KMS node (self-signed RA-TLS endpoint)
+curl -ks https://kms.dstack-eth-prod4.phala.network/prpc/GetMeta?json \
+  | jq -r .ca_cert > kms-root-ca.pem
+
+# 2. Cross-check its SPKI bytes against the on-chain DstackKms contract
+openssl x509 -in kms-root-ca.pem -pubkey -noout \
+  | openssl pkey -pubin -outform DER | xxd -p -c 0
+cast call --rpc-url https://ethereum-rpc.publicnode.com \
+  0xd343a3f5593b93D8056aB5D60c433622d7D65a80 \
+  "kmsInfo()(bytes,bytes,bytes,bytes)"
+```
+
+Embed the verified `kms-root-ca.pem` into your Docker Compose `configs:`.
 
 ## Performance vs `socat`
 

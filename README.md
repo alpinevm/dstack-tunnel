@@ -24,7 +24,7 @@ Attested TLS 1.3 mTLS TCP tunnel between [Phala dstack](https://github.com/Dstac
 3. **Hardened proxy & lifecycle:**
    - **TLS 1.3 only**, session resumption disabled on both client and server so every new TCP connection runs full certificate + expiry + allowlist verification (existing long-lived pooled connections stay open uninterrupted, including across certificate rotations).
    - **Pre-auth DoS isolation:** Separate `max_handshakes` and `max_connections` semaphores with fail-fast `try_acquire_owned()` backpressure — stalled internet sockets cannot starve authenticated streams, and total live sockets/tasks stay strictly bounded by `max_connections + max_handshakes`.
-   - **Optional channel-bound PSK (`DSTACK_TUNNEL_PSK` / `--psk`):** Defense-in-depth symmetric authentication via TLS ALPN + RFC 5705 `export_keying_material` + `HMAC-SHA3-256` (Keccak) checked inside the pre-auth handshake timeout before dialing upstream, with 2-key zero-downtime rotation.
+   - **Optional channel-bound PSK (`--psk`):** Defense-in-depth symmetric authentication via TLS ALPN + RFC 5705 `export_keying_material` + `HMAC-SHA3-256` (Keccak) checked inside the pre-auth handshake timeout before dialing upstream, with 2-key zero-downtime rotation.
    - **Local readiness endpoint (`--health-listen` + `probe`):** Reports `200 OK` / `503 Service Unavailable` based on live certificate validity (`not_before <= now < not_after`) without dialing upstream.
 
 ## Usage
@@ -39,6 +39,7 @@ dstack-tunnel server \
   --upstream postgres:5432 \
   --kms-ca /etc/dstack/kms-root-ca.pem \
   --allow-app 2222222222222222222222222222222222222222 \
+  --psk "${TUNNEL_PSK}" \
   --health-listen 127.0.0.1:15434
 ```
 
@@ -54,19 +55,20 @@ dstack-tunnel client \
   --upstream 1111111111111111111111111111111111111111-5434s.dstack-prod.phala.network:443 \
   --kms-ca /etc/dstack/kms-root-ca.pem \
   --allow-app 1111111111111111111111111111111111111111 \
+  --psk "${TUNNEL_PSK}" \
   --health-listen 127.0.0.1:15432
 ```
 
 TLS SNI defaults to the hostname in `--upstream`. Pass `--sni <hostname>` only if `--upstream` is an IP address or local port-forward.
 
-### Optional Pre-Shared Key (`DSTACK_TUNNEL_PSK` / `--psk`)
+### Optional Pre-Shared Key (`--psk`)
 
-For defense-in-depth on top of KMS-attested mTLS, set `DSTACK_TUNNEL_PSK` (or pass `--psk`) to a 64-char hex 32-byte key (`openssl rand -hex 32`) on both `server` and `client`. Setting it via `DSTACK_TUNNEL_PSK` in Compose `environment:` keeps the key out of process `argv`. Immediately after TLS 1.3 mTLS completes (with ALPN mode verification so mismatched sides fail fast with zero upstream dials), both sides derive a per-handshake secret via `export_keying_material` and mutually verify `HMAC-SHA3-256` tags in constant time (the PSK itself never goes on the wire; zero overhead during steady-state relay).
+For defense-in-depth on top of KMS-attested mTLS, pass `--psk "${TUNNEL_PSK:?}"` with a 64-char hex 32-byte key (`openssl rand -hex 32`) on both `server` and `client`. Immediately after TLS 1.3 mTLS completes (with ALPN mode verification so mismatched sides fail fast with zero upstream dials), both sides derive a per-handshake secret via `export_keying_material` and mutually verify `HMAC-SHA3-256` tags in constant time (the PSK itself never goes on the wire; zero overhead during steady-state relay).
 
-For zero-downtime rotation, `DSTACK_TUNNEL_PSK` accepts up to two comma-separated keys (`active,previous`):
-1. Deploy `server` with `DSTACK_TUNNEL_PSK=<new_key>,<old_key>`.
-2. Deploy `client` with `DSTACK_TUNNEL_PSK=<new_key>`.
-3. Update `server` to `DSTACK_TUNNEL_PSK=<new_key>`.
+For zero-downtime rotation, `--psk` accepts up to two comma-separated keys (`active,previous`):
+1. Deploy `server` with `--psk "${NEW_PSK},${OLD_PSK}"`.
+2. Deploy `client` with `--psk "${NEW_PSK}"`.
+3. Update `server` to `--psk "${NEW_PSK}"`.
 
 ### Container Healthcheck (`probe`)
 

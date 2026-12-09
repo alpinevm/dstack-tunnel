@@ -81,9 +81,8 @@ struct CommonArgs {
 
     /// Optional symmetric pre-shared key(s) (1 or 2 64-char hex keys, comma-
     /// or newline-delimited) for channel-bound `HMAC-SHA3-256` auth on top of
-    /// TLS 1.3 mTLS (key 1 = active, optional key 2 = rotation). Prefer setting
-    /// via `DSTACK_TUNNEL_PSK` env var so the key stays out of process argv.
-    #[arg(long, env = "DSTACK_TUNNEL_PSK", hide_env_values = true)]
+    /// TLS 1.3 mTLS (key 1 = active, optional key 2 = rotation).
+    #[arg(long)]
     psk: Option<TunnelPsk>,
 
     /// Allowed peer dstack `app_id`s (40-char hex, optional `0x` prefix).
@@ -157,9 +156,6 @@ fn validate_args(
         TunnelRole::Client => {
             resolve_client_sni(&common.upstream, sni).map_err(|error| error.to_string())?;
         }
-    }
-    if common.psk.is_none() && std::env::var_os("DSTACK_TUNNEL_PSK").is_some_and(|v| v.is_empty()) {
-        return Err("DSTACK_TUNNEL_PSK is set but empty".to_owned());
     }
     if common.health_listen == Some(common.listen) {
         return Err("--health-listen must differ from --listen".to_owned());

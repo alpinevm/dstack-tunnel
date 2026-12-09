@@ -590,7 +590,7 @@ async fn handle_server(
                 format!("PSK mode mismatch for {peer_addr}: client did not negotiate PSK ALPN")
             } else {
                 format!(
-                    "PSK mode mismatch for {peer_addr}: client requested PSK but server has no --psk / DSTACK_TUNNEL_PSK"
+                    "PSK mode mismatch for {peer_addr}: client requested PSK but server has no --psk"
                 )
             });
         }

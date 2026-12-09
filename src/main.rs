@@ -13,7 +13,7 @@ use dstack_tunnel::dstack::{
     MIN_CERT_TTL_SECS, TunnelRole,
 };
 use dstack_tunnel::proxy::{
-    BoundHealthServer, BoundTunnel, TunnelTuning, probe_health, resolve_client_sni,
+    BoundHealthServer, BoundTunnel, TunnelPsk, TunnelTuning, probe_health, resolve_client_sni,
     validate_upstream,
 };
 use dstack_tunnel::verifier::KmsRootCa;
@@ -78,6 +78,12 @@ struct CommonArgs {
     /// Path to the pinned dstack KMS Root CA PEM file.
     #[arg(long)]
     kms_ca: PathBuf,
+
+    /// Optional path to a file containing 1 or 2 64-char hex symmetric keys
+    /// (one per line) for channel-bound `HMAC-SHA3-256` authentication on top
+    /// of TLS 1.3 mTLS (line 1 = active key, optional line 2 = rotation key).
+    #[arg(long)]
+    psk_file: Option<PathBuf>,
 
     /// Allowed peer dstack `app_id`s (40-char hex, optional `0x` prefix).
     /// May be specified multiple times or comma-delimited.
@@ -248,6 +254,12 @@ async fn run(
         )
     })?;
     let kms_ca = KmsRootCa::from_pem(&kms_ca_pem)?;
+    let psk = common
+        .psk_file
+        .as_deref()
+        .map(TunnelPsk::from_file)
+        .transpose()?;
+    let psk_keys = psk.as_ref().map_or(0, TunnelPsk::key_count);
     let provider = default_crypto_provider();
 
     let shutdown = CancellationToken::new();
@@ -294,6 +306,7 @@ async fn run(
             common.allow_apps.iter().copied(),
             Arc::clone(&resolver),
             provider,
+            psk,
             tuning,
         )?,
         TunnelRole::Client => BoundTunnel::bind_client(
@@ -304,6 +317,7 @@ async fn run(
             common.allow_apps.iter().copied(),
             Arc::clone(&resolver),
             provider,
+            psk,
             tuning,
         )?,
     };
@@ -322,6 +336,7 @@ async fn run(
         listen = %tunnel.local_addr(),
         upstream = %common.upstream,
         allowed_peers = common.allow_apps.len(),
+        psk_keys,
         cert_ttl_secs = common.cert_ttl_secs,
         cert_refresh_secs = refresh_interval.as_secs(),
         max_connections = common.max_connections,

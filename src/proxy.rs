@@ -1,13 +1,18 @@
+use std::fmt;
+use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use hmac::{Hmac, Mac};
 use rustls::client::Resumption;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{DnsName, ServerName};
 use rustls::server::NoServerSessionStorage;
 use rustls::{ClientConfig, ServerConfig};
+use sha3::Sha3_256;
 use snafu::{ResultExt, Snafu, ensure};
 use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
 use tokio::io::{
@@ -17,6 +22,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 use crate::app_id::AppId;
 use crate::dstack::LiveCertResolver;
@@ -32,6 +38,13 @@ const KEEPALIVE_RETRIES: u32 = 3;
 const HEALTH_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const HEALTH_MAX_CONNS: usize = 16;
 const HEALTH_MAX_REQ_BYTES: usize = 4 * 1024;
+const PSK_EXPORTER_LABEL: &[u8] = b"EXPORTER-dstack-tunnel-psk-v1";
+const PSK_EXPORTER_CONTEXT: &[u8] = b"hmac-sha3-256";
+const PSK_CLIENT_DOMAIN: &[u8] = b"dstack-tunnel-psk-v1:client:";
+const PSK_SERVER_DOMAIN: &[u8] = b"dstack-tunnel-psk-v1:server:";
+const PSK_MAX_KEYS: usize = 2;
+
+type HmacSha3_256 = Hmac<Sha3_256>;
 
 #[derive(Debug, Snafu)]
 pub enum ProxyError {
@@ -49,6 +62,9 @@ pub enum ProxyError {
 
     #[snafu(display("invalid tunnel tuning configuration: {detail}"))]
     InvalidTuning { detail: String },
+
+    #[snafu(display("invalid PSK configuration: {detail}"))]
+    InvalidPsk { detail: String },
 
     #[snafu(display("failed to bind TCP listener on `{addr}`: {source}"))]
     Bind {
@@ -119,6 +135,112 @@ pub fn resolve_client_sni(
                 "upstream host is not a valid DNS hostname; pass `--sni <hostname>` when dialing an IP literal: {error}"
             ),
         }),
+    }
+}
+
+/// Optional symmetric pre-shared key(s) authenticated over each TLS 1.3
+/// handshake via RFC 5705 `export_keying_material` + `HMAC-SHA3-256`.
+///
+/// Accepts 1 or 2 32-byte hex keys (one per non-empty line):
+/// - Line 1 is the primary key used by `client` mode.
+/// - Optional line 2 is a secondary/previous key accepted by `server` mode for
+///   zero-downtime rotation (deploy server with `[new, old]`, deploy client
+///   with `[new]`, then drop `old` from server).
+#[derive(Clone)]
+pub struct TunnelPsk {
+    keys: Arc<[Zeroizing<[u8; 32]>]>,
+}
+
+impl fmt::Debug for TunnelPsk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TunnelPsk")
+            .field("key_count", &self.keys.len())
+            .field("keys", &"<redacted>")
+            .finish()
+    }
+}
+
+impl TunnelPsk {
+    /// Parses 1 or 2 64-char hex keys (optional `0x` prefix), ignoring blank
+    /// lines. Never includes raw key bytes in error messages.
+    pub fn parse(raw: &str) -> Result<Self, ProxyError> {
+        let mut keys: Vec<Zeroizing<[u8; 32]>> = Vec::with_capacity(PSK_MAX_KEYS);
+        for (idx, line) in raw.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let line_no = idx + 1;
+            ensure!(
+                keys.len() < PSK_MAX_KEYS,
+                InvalidPskSnafu {
+                    detail: format!("at most {PSK_MAX_KEYS} keys are allowed"),
+                }
+            );
+            let hex_str = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+                .unwrap_or(trimmed);
+            let mut key = Zeroizing::new([0_u8; 32]);
+            hex::decode_to_slice(hex_str, key.as_mut_slice()).map_err(|_| {
+                ProxyError::InvalidPsk {
+                    detail: format!("line {line_no}: expected 64 hex characters (32-byte key)"),
+                }
+            })?;
+            ensure!(
+                *key != [0_u8; 32],
+                InvalidPskSnafu {
+                    detail: format!("line {line_no}: all-zero key is not allowed"),
+                }
+            );
+            keys.push(key);
+        }
+        ensure!(
+            !keys.is_empty(),
+            InvalidPskSnafu {
+                detail: "PSK file contains no keys".to_owned(),
+            }
+        );
+        if keys.len() == 2 {
+            ensure!(
+                *keys[0] != *keys[1],
+                InvalidPskSnafu {
+                    detail: "primary and secondary keys must be distinct".to_owned(),
+                }
+            );
+        }
+        Ok(Self { keys: keys.into() })
+    }
+
+    /// Loads and parses a PSK file from disk, wiping the raw file bytes on drop.
+    pub fn from_file(path: &Path) -> Result<Self, ProxyError> {
+        #[cfg(unix)]
+        if let Ok(meta) = fs::metadata(path) {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                tracing::warn!(
+                    path = %path.display(),
+                    mode = format_args!("{mode:04o}"),
+                    "--psk-file is readable by group/other; prefer mode 0400"
+                );
+            }
+        }
+        let raw_bytes = Zeroizing::new(fs::read(path).map_err(|error| ProxyError::InvalidPsk {
+            detail: format!("failed to read `{}`: {error}", path.display()),
+        })?);
+        let text = std::str::from_utf8(&raw_bytes).map_err(|_| ProxyError::InvalidPsk {
+            detail: format!("`{}` is not valid UTF-8", path.display()),
+        })?;
+        Self::parse(text)
+    }
+
+    pub fn key_count(&self) -> usize {
+        self.keys.len()
+    }
+
+    fn primary_key(&self) -> &[u8; 32] {
+        &self.keys[0]
     }
 }
 
@@ -197,11 +319,13 @@ enum TunnelMode {
     Server {
         acceptor: TlsAcceptor,
         upstream: String,
+        psk: Option<TunnelPsk>,
     },
     Client {
         connector: TlsConnector,
         upstream: String,
         sni: ServerName<'static>,
+        psk: Option<TunnelPsk>,
     },
 }
 
@@ -224,6 +348,7 @@ impl BoundTunnel {
         allowed_apps: impl IntoIterator<Item = AppId>,
         cert_resolver: Arc<LiveCertResolver>,
         provider: Arc<CryptoProvider>,
+        psk: Option<TunnelPsk>,
         tuning: TunnelTuning,
     ) -> Result<Self, ProxyError> {
         tuning.validate()?;
@@ -254,7 +379,11 @@ impl BoundTunnel {
         Ok(Self {
             listener,
             local_addr,
-            mode: TunnelMode::Server { acceptor, upstream },
+            mode: TunnelMode::Server {
+                acceptor,
+                upstream,
+                psk,
+            },
             tuning,
         })
     }
@@ -272,6 +401,7 @@ impl BoundTunnel {
         allowed_apps: impl IntoIterator<Item = AppId>,
         cert_resolver: Arc<LiveCertResolver>,
         provider: Arc<CryptoProvider>,
+        psk: Option<TunnelPsk>,
         tuning: TunnelTuning,
     ) -> Result<Self, ProxyError> {
         tuning.validate()?;
@@ -300,6 +430,7 @@ impl BoundTunnel {
                 connector,
                 upstream,
                 sni: server_name,
+                psk,
             },
             tuning,
         })
@@ -378,12 +509,17 @@ impl BoundTunnel {
             let tuning = self.tuning;
             active.spawn(async move {
                 let result = match mode.as_ref() {
-                    TunnelMode::Server { acceptor, upstream } => {
+                    TunnelMode::Server {
+                        acceptor,
+                        upstream,
+                        psk,
+                    } => {
                         handle_server(
                             inbound,
                             peer_addr,
                             acceptor,
                             upstream,
+                            psk.as_ref(),
                             permit,
                             conn_permits,
                             tuning,
@@ -394,9 +530,10 @@ impl BoundTunnel {
                         connector,
                         upstream,
                         sni,
+                        psk,
                     } => {
                         let _conn_permit = permit;
-                        handle_client(inbound, connector, upstream, sni, tuning).await
+                        handle_client(inbound, connector, upstream, sni, psk.as_ref(), tuning).await
                     }
                 };
                 match result {
@@ -440,24 +577,36 @@ async fn handle_server(
     peer_addr: SocketAddr,
     acceptor: &TlsAcceptor,
     upstream: &str,
+    psk: Option<&TunnelPsk>,
     handshake_permit: tokio::sync::OwnedSemaphorePermit,
     conn_permits: Arc<Semaphore>,
     tuning: TunnelTuning,
 ) -> Result<(), ConnFailure> {
-    // Authenticate peer while holding only a pre-auth handshake permit.
-    let tls_result = tokio::time::timeout(tuning.handshake_timeout, acceptor.accept(inbound)).await;
-    let mut tls_in = match tls_result {
+    // Authenticate peer (TLS 1.3 mTLS + optional channel-bound PSK) under a
+    // single handshake timeout while holding only a pre-auth handshake permit.
+    let auth_result = tokio::time::timeout(tuning.handshake_timeout, async {
+        let mut tls_in = acceptor
+            .accept(inbound)
+            .await
+            .map_err(|error| format!("TLS accept handshake rejected {peer_addr}: {error}"))?;
+        if let Some(psk) = psk {
+            verify_psk_server(&mut tls_in, psk)
+                .await
+                .map_err(|detail| format!("PSK auth failed for {peer_addr}: {detail}"))?;
+        }
+        Ok::<_, String>(tls_in)
+    })
+    .await;
+    let mut tls_in = match auth_result {
         Ok(Ok(stream)) => stream,
-        Ok(Err(error)) => {
+        Ok(Err(reason)) => {
             drop(handshake_permit);
-            return Err(ConnFailure::Setup(format!(
-                "TLS accept handshake rejected {peer_addr}: {error}"
-            )));
+            return Err(ConnFailure::Setup(reason));
         }
         Err(_) => {
             drop(handshake_permit);
             return Err(ConnFailure::Setup(format!(
-                "TLS accept handshake timed out for {peer_addr}"
+                "TLS/PSK accept handshake timed out for {peer_addr}"
             )));
         }
     };
@@ -482,22 +631,116 @@ async fn handle_client(
     connector: &TlsConnector,
     upstream: &str,
     sni: &ServerName<'static>,
+    psk: Option<&TunnelPsk>,
     tuning: TunnelTuning,
 ) -> Result<(), ConnFailure> {
     let raw_out = connect_tcp(upstream, tuning.connect_timeout).await?;
-    let mut tls_out = tokio::time::timeout(
-        tuning.handshake_timeout,
-        connector.connect(sni.clone(), raw_out),
-    )
+    let mut tls_out = tokio::time::timeout(tuning.handshake_timeout, async {
+        let mut tls_out = connector
+            .connect(sni.clone(), raw_out)
+            .await
+            .map_err(|error| format!("TLS connect handshake failed to {upstream}: {error}"))?;
+        if let Some(psk) = psk {
+            verify_psk_client(&mut tls_out, psk)
+                .await
+                .map_err(|detail| format!("PSK auth failed to {upstream}: {detail}"))?;
+        }
+        Ok::<_, String>(tls_out)
+    })
     .await
-    .map_err(|_| ConnFailure::Setup(format!("TLS connect handshake timed out to {upstream}")))?
-    .map_err(|error| {
-        ConnFailure::Setup(format!(
-            "TLS connect handshake failed to {upstream}: {error}"
-        ))
-    })?;
+    .map_err(|_| ConnFailure::Setup(format!("TLS/PSK connect handshake timed out to {upstream}")))?
+    .map_err(ConnFailure::Setup)?;
 
     relay(&mut inbound, &mut tls_out).await
+}
+
+fn compute_psk_tag(key: &[u8; 32], domain: &[u8], exporter: &[u8; 32]) -> [u8; 32] {
+    let mut mac = HmacSha3_256::new_from_slice(key).expect("HMAC-SHA3-256 accepts any key length");
+    mac.update(domain);
+    mac.update(exporter);
+    mac.finalize().into_bytes().into()
+}
+
+async fn verify_psk_server(
+    tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    psk: &TunnelPsk,
+) -> Result<(), String> {
+    let mut exporter = Zeroizing::new([0_u8; 32]);
+    tls.get_ref()
+        .1
+        .export_keying_material(
+            exporter.as_mut_slice(),
+            PSK_EXPORTER_LABEL,
+            Some(PSK_EXPORTER_CONTEXT),
+        )
+        .map_err(|error| format!("TLS exporter failed: {error}"))?;
+
+    let mut client_tag = [0_u8; 32];
+    tls.read_exact(&mut client_tag)
+        .await
+        .map_err(|error| format!("failed to read client PSK tag: {error}"))?;
+
+    // Check every configured key without short-circuiting so timing does not
+    // distinguish which key slot matched.
+    let mut matched_key: Option<&[u8; 32]> = None;
+    for key in psk.keys.iter() {
+        let mut mac = HmacSha3_256::new_from_slice(key.as_slice())
+            .expect("HMAC-SHA3-256 accepts any key length");
+        mac.update(PSK_CLIENT_DOMAIN);
+        mac.update(exporter.as_slice());
+        if mac.verify_slice(&client_tag).is_ok() {
+            matched_key = Some(key);
+        }
+    }
+    let Some(matched_key) = matched_key else {
+        return Err("client PSK tag mismatch".to_owned());
+    };
+
+    let server_tag = compute_psk_tag(matched_key, PSK_SERVER_DOMAIN, &exporter);
+    tls.write_all(&server_tag)
+        .await
+        .map_err(|error| format!("failed to write server PSK tag: {error}"))?;
+    tls.flush()
+        .await
+        .map_err(|error| format!("failed to flush server PSK tag: {error}"))?;
+    Ok(())
+}
+
+async fn verify_psk_client(
+    tls: &mut tokio_rustls::client::TlsStream<TcpStream>,
+    psk: &TunnelPsk,
+) -> Result<(), String> {
+    let mut exporter = Zeroizing::new([0_u8; 32]);
+    tls.get_ref()
+        .1
+        .export_keying_material(
+            exporter.as_mut_slice(),
+            PSK_EXPORTER_LABEL,
+            Some(PSK_EXPORTER_CONTEXT),
+        )
+        .map_err(|error| format!("TLS exporter failed: {error}"))?;
+
+    let primary = psk.primary_key();
+    let client_tag = compute_psk_tag(primary, PSK_CLIENT_DOMAIN, &exporter);
+    tls.write_all(&client_tag)
+        .await
+        .map_err(|error| format!("failed to write client PSK tag: {error}"))?;
+    tls.flush()
+        .await
+        .map_err(|error| format!("failed to flush client PSK tag: {error}"))?;
+
+    let mut server_tag = [0_u8; 32];
+    tls.read_exact(&mut server_tag)
+        .await
+        .map_err(|error| format!("failed to read server PSK tag: {error}"))?;
+
+    let mut mac = HmacSha3_256::new_from_slice(primary.as_slice())
+        .expect("HMAC-SHA3-256 accepts any key length");
+    mac.update(PSK_SERVER_DOMAIN);
+    mac.update(exporter.as_slice());
+    mac.verify_slice(&server_tag)
+        .map_err(|_| "server PSK tag mismatch".to_owned())?;
+    Ok(())
 }
 
 async fn connect_tcp(upstream: &str, timeout: Duration) -> Result<TcpStream, ConnFailure> {

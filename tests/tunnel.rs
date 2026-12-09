@@ -11,8 +11,8 @@ use dstack_tunnel::dstack::{
     DstackCertFetcher, DstackError, GetTlsKeyResponse, LiveCertResolver, TunnelRole,
 };
 use dstack_tunnel::proxy::{
-    BoundHealthServer, BoundTunnel, ProxyError, TunnelTuning, probe_health, resolve_client_sni,
-    validate_upstream,
+    BoundHealthServer, BoundTunnel, ProxyError, TunnelPsk, TunnelTuning, probe_health,
+    resolve_client_sni, validate_upstream,
 };
 use dstack_tunnel::verifier::{
     APP_CA_USAGE, APP_CUSTOM_USAGE, DstackPeerVerifier, KmsRootCa, PHALA_RATLS_APP_ID_OID,
@@ -475,6 +475,7 @@ async fn allowed_peers_proxy_traffic_bidirectionally_and_strip_root_ca() {
         [api_app],
         Arc::clone(&server_resolver),
         Arc::clone(&provider),
+        None,
         TunnelTuning::default(),
     )
     .unwrap();
@@ -501,6 +502,7 @@ async fn allowed_peers_proxy_traffic_bidirectionally_and_strip_root_ca() {
         [pg_app],
         client_resolver,
         provider,
+        None,
         TunnelTuning::default(),
     )
     .unwrap();
@@ -559,6 +561,7 @@ async fn rejects_disallowed_app_id_signed_by_same_kms_without_touching_upstream(
         [api_app],
         server_resolver,
         Arc::clone(&provider),
+        None,
         TunnelTuning::default(),
     )
     .unwrap();
@@ -583,6 +586,7 @@ async fn rejects_disallowed_app_id_signed_by_same_kms_without_touching_upstream(
         [pg_app],
         rogue_resolver,
         provider,
+        None,
         TunnelTuning::default(),
     )
     .unwrap();
@@ -638,6 +642,7 @@ async fn connect_rejects_server_with_unexpected_app_id() {
         [api_app],
         server_resolver,
         Arc::clone(&provider),
+        None,
         TunnelTuning::default(),
     )
     .unwrap();
@@ -662,6 +667,7 @@ async fn connect_rejects_server_with_unexpected_app_id() {
         [pg_app],
         client_resolver,
         provider,
+        None,
         TunnelTuning::default(),
     )
     .unwrap();
@@ -709,6 +715,7 @@ async fn live_cert_rotation_presents_new_cert_on_wire_and_disables_resumption() 
         [api_app],
         Arc::clone(&server_resolver),
         Arc::clone(&provider),
+        None,
         TunnelTuning::default(),
     )
     .unwrap();
@@ -973,6 +980,7 @@ async fn preauth_handshake_saturation_does_not_starve_authenticated_connections(
         [api_app],
         server_resolver,
         Arc::clone(&provider),
+        None,
         TunnelTuning {
             max_connections: 1,
             max_handshakes: 2,
@@ -1003,6 +1011,7 @@ async fn preauth_handshake_saturation_does_not_starve_authenticated_connections(
         [pg_app],
         client_resolver,
         provider,
+        None,
         TunnelTuning::default(),
     )
     .unwrap();
@@ -1104,6 +1113,7 @@ async fn health_endpoint_tracks_cert_expiry_without_dialing_upstream() {
         [pg_app],
         Arc::clone(&resolver),
         provider,
+        None,
         TunnelTuning::default(),
     )
     .unwrap();
@@ -1230,6 +1240,7 @@ async fn half_close_delivers_server_response_after_client_eof() {
         [api_app],
         server_resolver,
         Arc::clone(&provider),
+        None,
         TunnelTuning::default(),
     )
     .unwrap();
@@ -1254,6 +1265,7 @@ async fn half_close_delivers_server_response_after_client_eof() {
         [pg_app],
         client_resolver,
         provider,
+        None,
         TunnelTuning::default(),
     )
     .unwrap();
@@ -1300,6 +1312,7 @@ async fn rejects_ip_literal_sni_and_zero_tuning_limits() {
         [pg_app],
         Arc::clone(&client_resolver),
         Arc::clone(&provider),
+        None,
         TunnelTuning::default(),
     )
     .err()
@@ -1315,6 +1328,7 @@ async fn rejects_ip_literal_sni_and_zero_tuning_limits() {
         [pg_app],
         Arc::clone(&client_resolver),
         Arc::clone(&provider),
+        None,
         TunnelTuning::default(),
     )
     .err()
@@ -1330,6 +1344,7 @@ async fn rejects_ip_literal_sni_and_zero_tuning_limits() {
         [pg_app],
         Arc::clone(&client_resolver),
         Arc::clone(&provider),
+        None,
         TunnelTuning::default(),
     )
     .unwrap();
@@ -1366,6 +1381,7 @@ async fn rejects_ip_literal_sni_and_zero_tuning_limits() {
             [pg_app],
             Arc::clone(&client_resolver),
             Arc::clone(&provider),
+            None,
             bad,
         )
         .err()
@@ -1841,6 +1857,7 @@ async fn connect_disables_client_resumption_against_ticket_issuing_server() {
         [pg_app],
         client_resolver,
         provider,
+        None,
         TunnelTuning::default(),
     )
     .unwrap();
@@ -2138,4 +2155,332 @@ fn verifier_enforces_app_ca_key_usage_strict_der_and_redacted_usage_errors() {
         !usage_err.contains("INJECTED_LOG_LINE"),
         "usage error must not echo untrusted peer strings: {usage_err}"
     );
+}
+
+#[test]
+fn psk_parsing_validates_format_and_redacts_secrets() {
+    let k1 = "1111111111111111111111111111111111111111111111111111111111111111";
+    let k2 = "0x2222222222222222222222222222222222222222222222222222222222222222";
+    let k3 = "3333333333333333333333333333333333333333333333333333333333333333";
+
+    // 1 key and 2 keys (with blank lines / 0x prefix) parse cleanly and redact Debug.
+    let one = TunnelPsk::parse(&format!("\n  {k1}  \n")).unwrap();
+    assert_eq!(one.key_count(), 1);
+    assert!(
+        !format!("{one:?}").contains("11111111"),
+        "Debug must redact PSK bytes"
+    );
+
+    let two = TunnelPsk::parse(&format!("{k1}\n\n{k2}\n")).unwrap();
+    assert_eq!(two.key_count(), 2);
+
+    // Load from file on disk.
+    let dir = tempfile::tempdir().unwrap();
+    let psk_path = dir.path().join("tunnel.psk");
+    std::fs::write(&psk_path, format!("{k2}\n{k1}\n")).unwrap();
+    let loaded = TunnelPsk::from_file(&psk_path).unwrap();
+    assert_eq!(loaded.key_count(), 2);
+
+    // Reject empty, >2 keys, duplicate keys, all-zero key, and malformed hex (redacting secret).
+    assert!(matches!(
+        TunnelPsk::parse("  \n\n "),
+        Err(ProxyError::InvalidPsk { .. })
+    ));
+    assert!(matches!(
+        TunnelPsk::parse(&format!("{k1}\n{k2}\n{k3}")),
+        Err(ProxyError::InvalidPsk { .. })
+    ));
+    assert!(matches!(
+        TunnelPsk::parse(&format!("{k1}\n0x{k1}")),
+        Err(ProxyError::InvalidPsk { .. })
+    ));
+    assert!(matches!(
+        TunnelPsk::parse("0000000000000000000000000000000000000000000000000000000000000000"),
+        Err(ProxyError::InvalidPsk { .. })
+    ));
+    let bad_err = TunnelPsk::parse("SUPER_SECRET_NOT_HEX")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !bad_err.contains("SUPER_SECRET_NOT_HEX"),
+        "parse error must not echo key material: {bad_err}"
+    );
+}
+
+#[tokio::test]
+async fn psk_authenticates_matching_peers_supports_rotation_and_rejects_mismatches() {
+    let kms_root = Arc::new(MockCa::new_kms_root("Dstack KMS CA"));
+    let kms_ca = kms_root.kms_root_ca();
+    let pg_app: AppId = POSTGRES_APP.parse().unwrap();
+    let api_app: AppId = API_BLUE_APP.parse().unwrap();
+
+    let pg_agent = MockDstackAgent::spawn(Arc::clone(&kms_root), pg_app);
+    let api_agent = MockDstackAgent::spawn(Arc::clone(&kms_root), api_app);
+    let shutdown = CancellationToken::new();
+    let (echo_addr, echo_conns) = spawn_echo_server(shutdown.clone()).await;
+    let provider = default_crypto_provider();
+
+    let (server_resolver, _) = LiveCertResolver::initialize(DstackCertFetcher::new(
+        pg_agent.socket_path.clone(),
+        "postgres".to_owned(),
+        TunnelRole::Server,
+        Duration::from_hours(1),
+        kms_ca.clone(),
+        Arc::clone(&provider),
+    ))
+    .await
+    .unwrap();
+    let (client_resolver, _) = LiveCertResolver::initialize(DstackCertFetcher::new(
+        api_agent.socket_path.clone(),
+        "api-blue".to_owned(),
+        TunnelRole::Client,
+        Duration::from_hours(1),
+        kms_ca.clone(),
+        Arc::clone(&provider),
+    ))
+    .await
+    .unwrap();
+
+    let k1_hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let k2_hex = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let k3_hex = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    let psk_k1 = TunnelPsk::parse(k1_hex).unwrap();
+    let psk_k2 = TunnelPsk::parse(k2_hex).unwrap();
+    let psk_k3 = TunnelPsk::parse(k3_hex).unwrap();
+    let psk_rot = TunnelPsk::parse(&format!("{k2_hex}\n{k1_hex}")).unwrap();
+
+    // 1. Server with single PSK [k1].
+    let server_k1 = BoundTunnel::bind_server(
+        "127.0.0.1:0".parse().unwrap(),
+        echo_addr.to_string(),
+        kms_ca.clone(),
+        [api_app],
+        Arc::clone(&server_resolver),
+        Arc::clone(&provider),
+        Some(psk_k1.clone()),
+        TunnelTuning::default(),
+    )
+    .unwrap();
+    let server_k1_addr = server_k1.local_addr();
+    let server_k1_task = tokio::spawn(server_k1.run(shutdown.clone()));
+
+    // 1a. Matching client [k1] succeeds end-to-end.
+    let client_ok = BoundTunnel::bind_client(
+        "127.0.0.1:0".parse().unwrap(),
+        server_k1_addr.to_string(),
+        Some("postgres.dstack.local"),
+        kms_ca.clone(),
+        [pg_app],
+        Arc::clone(&client_resolver),
+        Arc::clone(&provider),
+        Some(psk_k1.clone()),
+        TunnelTuning::default(),
+    )
+    .unwrap();
+    let client_ok_addr = client_ok.local_addr();
+    let client_ok_task = tokio::spawn(client_ok.run(shutdown.clone()));
+
+    let mut s = TcpStream::connect(client_ok_addr).await.unwrap();
+    s.write_all(b"secret-ok").await.unwrap();
+    let mut buf = [0_u8; 9];
+    s.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"secret-ok");
+    drop(s);
+    assert_eq!(echo_conns.load(Ordering::SeqCst), 1);
+
+    // 1b. Wrong PSK [k2] rejected with ZERO upstream dials.
+    let client_wrong = BoundTunnel::bind_client(
+        "127.0.0.1:0".parse().unwrap(),
+        server_k1_addr.to_string(),
+        Some("postgres.dstack.local"),
+        kms_ca.clone(),
+        [pg_app],
+        Arc::clone(&client_resolver),
+        Arc::clone(&provider),
+        Some(psk_k2.clone()),
+        TunnelTuning::default(),
+    )
+    .unwrap();
+    let client_wrong_addr = client_wrong.local_addr();
+    let client_wrong_task = tokio::spawn(client_wrong.run(shutdown.clone()));
+
+    let mut s = TcpStream::connect(client_wrong_addr).await.unwrap();
+    let _ = s.write_all(b"should-fail").await;
+    let mut reply = [0_u8; 11];
+    assert!(
+        s.read_exact(&mut reply).await.is_err(),
+        "wrong PSK must be rejected"
+    );
+    assert_eq!(
+        echo_conns.load(Ordering::SeqCst),
+        1,
+        "wrong PSK must never dial upstream"
+    );
+
+    // 1c. Client with NO PSK rejected by PSK-requiring server with ZERO upstream dials.
+    let client_no_psk = BoundTunnel::bind_client(
+        "127.0.0.1:0".parse().unwrap(),
+        server_k1_addr.to_string(),
+        Some("postgres.dstack.local"),
+        kms_ca.clone(),
+        [pg_app],
+        Arc::clone(&client_resolver),
+        Arc::clone(&provider),
+        None,
+        TunnelTuning::default(),
+    )
+    .unwrap();
+    let client_no_psk_addr = client_no_psk.local_addr();
+    let client_no_psk_task = tokio::spawn(client_no_psk.run(shutdown.clone()));
+
+    let mut s = TcpStream::connect(client_no_psk_addr).await.unwrap();
+    let _ = s.write_all(&[0x42_u8; 64]).await;
+    let mut reply = [0_u8; 8];
+    assert!(
+        s.read_exact(&mut reply).await.is_err(),
+        "client without PSK must be rejected by PSK server"
+    );
+    assert_eq!(
+        echo_conns.load(Ordering::SeqCst),
+        1,
+        "missing client PSK must never dial upstream"
+    );
+
+    // 2. Server with NO PSK rejected by PSK-requiring client (server cannot produce valid tag).
+    let server_no_psk = BoundTunnel::bind_server(
+        "127.0.0.1:0".parse().unwrap(),
+        echo_addr.to_string(),
+        kms_ca.clone(),
+        [api_app],
+        Arc::clone(&server_resolver),
+        Arc::clone(&provider),
+        None,
+        TunnelTuning::default(),
+    )
+    .unwrap();
+    let server_no_psk_addr = server_no_psk.local_addr();
+    let server_no_psk_task = tokio::spawn(server_no_psk.run(shutdown.clone()));
+
+    let client_expect_psk = BoundTunnel::bind_client(
+        "127.0.0.1:0".parse().unwrap(),
+        server_no_psk_addr.to_string(),
+        Some("postgres.dstack.local"),
+        kms_ca.clone(),
+        [pg_app],
+        Arc::clone(&client_resolver),
+        Arc::clone(&provider),
+        Some(psk_k1.clone()),
+        TunnelTuning::default(),
+    )
+    .unwrap();
+    let client_expect_psk_addr = client_expect_psk.local_addr();
+    let client_expect_psk_task = tokio::spawn(client_expect_psk.run(shutdown.clone()));
+
+    let mut s = TcpStream::connect(client_expect_psk_addr).await.unwrap();
+    let _ = s.write_all(b"nope").await;
+    let mut reply = [0_u8; 4];
+    assert!(
+        s.read_exact(&mut reply).await.is_err(),
+        "PSK client must reject a server that lacks the matching PSK"
+    );
+
+    // 3. Zero-downtime rotation: server [k2, k1] accepts BOTH client [k1] (old)
+    //    AND client [k2] (new), while still rejecting client [k3].
+    let server_rot = BoundTunnel::bind_server(
+        "127.0.0.1:0".parse().unwrap(),
+        echo_addr.to_string(),
+        kms_ca.clone(),
+        [api_app],
+        server_resolver,
+        Arc::clone(&provider),
+        Some(psk_rot),
+        TunnelTuning::default(),
+    )
+    .unwrap();
+    let server_rot_addr = server_rot.local_addr();
+    let server_rot_task = tokio::spawn(server_rot.run(shutdown.clone()));
+
+    let client_old = BoundTunnel::bind_client(
+        "127.0.0.1:0".parse().unwrap(),
+        server_rot_addr.to_string(),
+        Some("postgres.dstack.local"),
+        kms_ca.clone(),
+        [pg_app],
+        Arc::clone(&client_resolver),
+        Arc::clone(&provider),
+        Some(psk_k1),
+        TunnelTuning::default(),
+    )
+    .unwrap();
+    let client_old_addr = client_old.local_addr();
+    let client_old_task = tokio::spawn(client_old.run(shutdown.clone()));
+
+    let client_new = BoundTunnel::bind_client(
+        "127.0.0.1:0".parse().unwrap(),
+        server_rot_addr.to_string(),
+        Some("postgres.dstack.local"),
+        kms_ca.clone(),
+        [pg_app],
+        Arc::clone(&client_resolver),
+        Arc::clone(&provider),
+        Some(psk_k2),
+        TunnelTuning::default(),
+    )
+    .unwrap();
+    let client_new_addr = client_new.local_addr();
+    let client_new_task = tokio::spawn(client_new.run(shutdown.clone()));
+
+    let client_bad = BoundTunnel::bind_client(
+        "127.0.0.1:0".parse().unwrap(),
+        server_rot_addr.to_string(),
+        Some("postgres.dstack.local"),
+        kms_ca,
+        [pg_app],
+        client_resolver,
+        provider,
+        Some(psk_k3),
+        TunnelTuning::default(),
+    )
+    .unwrap();
+    let client_bad_addr = client_bad.local_addr();
+    let client_bad_task = tokio::spawn(client_bad.run(shutdown.clone()));
+
+    let before_rot = echo_conns.load(Ordering::SeqCst);
+    for (addr, msg) in [
+        (client_old_addr, b"old-key!"),
+        (client_new_addr, b"new-key!"),
+    ] {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(msg).await.unwrap();
+        let mut reply = [0_u8; 8];
+        s.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, msg);
+    }
+    assert_eq!(echo_conns.load(Ordering::SeqCst), before_rot + 2);
+
+    let mut s = TcpStream::connect(client_bad_addr).await.unwrap();
+    let _ = s.write_all(b"bad-key!").await;
+    let mut reply = [0_u8; 8];
+    assert!(s.read_exact(&mut reply).await.is_err());
+    assert_eq!(
+        echo_conns.load(Ordering::SeqCst),
+        before_rot + 2,
+        "unmatched PSK during rotation must never dial upstream"
+    );
+
+    shutdown.cancel();
+    for task in [
+        server_k1_task,
+        client_ok_task,
+        client_wrong_task,
+        client_no_psk_task,
+        server_no_psk_task,
+        client_expect_psk_task,
+        server_rot_task,
+        client_old_task,
+        client_new_task,
+        client_bad_task,
+    ] {
+        task.await.unwrap();
+    }
 }

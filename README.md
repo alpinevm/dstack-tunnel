@@ -24,6 +24,7 @@ Attested TLS 1.3 mTLS TCP tunnel between [Phala dstack](https://github.com/Dstac
 3. **Hardened proxy & lifecycle:**
    - **TLS 1.3 only**, session resumption disabled on both client and server so every new TCP connection runs full certificate + expiry + allowlist verification (existing long-lived pooled connections stay open uninterrupted, including across certificate rotations).
    - **Pre-auth DoS isolation:** Separate `max_handshakes` and `max_connections` semaphores with fail-fast `try_acquire_owned()` backpressure — stalled internet sockets cannot starve authenticated streams, and total live sockets/tasks stay strictly bounded by `max_connections + max_handshakes`.
+   - **Optional channel-bound PSK (`--psk-file`):** Defense-in-depth symmetric authentication via RFC 5705 TLS `export_keying_material` + `HMAC-SHA3-256` (Keccak) checked inside the pre-auth handshake timeout before dialing upstream, with 2-line zero-downtime key rotation.
    - **Local readiness endpoint (`--health-listen` + `probe`):** Reports `200 OK` / `503 Service Unavailable` based on live certificate validity (`not_before <= now < not_after`) without dialing upstream.
 
 ## Usage
@@ -57,6 +58,15 @@ dstack-tunnel client \
 ```
 
 TLS SNI defaults to the hostname in `--upstream`. Pass `--sni <hostname>` only if `--upstream` is an IP address or local port-forward.
+
+### Optional Pre-Shared Key (`--psk-file`)
+
+For defense-in-depth on top of KMS-attested mTLS, pass `--psk-file /run/secrets/tunnel.psk` (mode `0400`, 64-char hex = 32-byte key generated via `openssl rand -hex 32`) on both `server` and `client`. Immediately after TLS 1.3 mTLS completes and before dialing upstream, both sides derive a per-handshake secret via `export_keying_material` and mutually verify `HMAC-SHA3-256` tags in constant time (the PSK itself never goes on the wire; zero overhead during steady-state relay).
+
+For zero-downtime rotation, `--psk-file` accepts up to two keys (line 1 = active, line 2 = previous):
+1. Deploy `server` with `[new_key, old_key]`.
+2. Deploy `client` with `[new_key]`.
+3. Remove `old_key` from `server`.
 
 ### Container Healthcheck (`probe`)
 

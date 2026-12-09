@@ -2317,7 +2317,9 @@ async fn psk_authenticates_matching_peers_supports_rotation_and_rejects_mismatch
         "wrong PSK must never dial upstream"
     );
 
-    // 1c. Client with NO PSK rejected by PSK-requiring server with ZERO upstream dials.
+    // 1c. Client with NO PSK rejected IMMEDIATELY via ALPN mismatch even without
+    //     sending any bytes (no stall on server-speaks-first / short-write protocols)
+    //     and with ZERO upstream dials.
     let client_no_psk = BoundTunnel::bind_client(
         "127.0.0.1:0".parse().unwrap(),
         server_k1_addr.to_string(),
@@ -2333,20 +2335,24 @@ async fn psk_authenticates_matching_peers_supports_rotation_and_rejects_mismatch
     let client_no_psk_addr = client_no_psk.local_addr();
     let client_no_psk_task = tokio::spawn(client_no_psk.run(shutdown.clone()));
 
-    let mut s = TcpStream::connect(client_no_psk_addr).await.unwrap();
-    let _ = s.write_all(&[0x42_u8; 64]).await;
-    let mut reply = [0_u8; 8];
-    assert!(
-        s.read_exact(&mut reply).await.is_err(),
-        "client without PSK must be rejected by PSK server"
-    );
+    tokio::time::timeout(Duration::from_millis(500), async {
+        let mut s = TcpStream::connect(client_no_psk_addr).await.unwrap();
+        let mut reply = [0_u8; 8];
+        assert!(
+            s.read_exact(&mut reply).await.is_err(),
+            "client without PSK must be rejected immediately via ALPN mismatch"
+        );
+    })
+    .await
+    .expect("missing client PSK must reject immediately without waiting for handshake_timeout");
     assert_eq!(
         echo_conns.load(Ordering::SeqCst),
         1,
         "missing client PSK must never dial upstream"
     );
 
-    // 2. Server with NO PSK rejected by PSK-requiring client (server cannot produce valid tag).
+    // 2. Server with NO PSK rejects PSK-requiring client via ALPN BEFORE dialing
+    //    upstream (ZERO upstream dials, ZERO stray tag bytes).
     let server_no_psk = BoundTunnel::bind_server(
         "127.0.0.1:0".parse().unwrap(),
         echo_addr.to_string(),
@@ -2376,12 +2382,21 @@ async fn psk_authenticates_matching_peers_supports_rotation_and_rejects_mismatch
     let client_expect_psk_addr = client_expect_psk.local_addr();
     let client_expect_psk_task = tokio::spawn(client_expect_psk.run(shutdown.clone()));
 
-    let mut s = TcpStream::connect(client_expect_psk_addr).await.unwrap();
-    let _ = s.write_all(b"nope").await;
-    let mut reply = [0_u8; 4];
-    assert!(
-        s.read_exact(&mut reply).await.is_err(),
-        "PSK client must reject a server that lacks the matching PSK"
+    tokio::time::timeout(Duration::from_millis(500), async {
+        let mut s = TcpStream::connect(client_expect_psk_addr).await.unwrap();
+        let _ = s.write_all(b"nope").await;
+        let mut reply = [0_u8; 4];
+        assert!(
+            s.read_exact(&mut reply).await.is_err(),
+            "PSK client must be rejected immediately by a non-PSK server"
+        );
+    })
+    .await
+    .expect("server without PSK must reject PSK client immediately");
+    assert_eq!(
+        echo_conns.load(Ordering::SeqCst),
+        1,
+        "non-PSK server must reject PSK client via ALPN before dialing upstream"
     );
 
     // 3. Zero-downtime rotation: server [k2, k1] accepts BOTH client [k1] (old)

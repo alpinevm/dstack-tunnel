@@ -38,6 +38,7 @@ const KEEPALIVE_RETRIES: u32 = 3;
 const HEALTH_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const HEALTH_MAX_CONNS: usize = 16;
 const HEALTH_MAX_REQ_BYTES: usize = 4 * 1024;
+const PSK_ALPN: &[u8] = b"dstack-tunnel-psk/1";
 const PSK_EXPORTER_LABEL: &[u8] = b"EXPORTER-dstack-tunnel-psk-v1";
 const PSK_EXPORTER_CONTEXT: &[u8] = b"hmac-sha3-256";
 const PSK_CLIENT_DOMAIN: &[u8] = b"dstack-tunnel-psk-v1:client:";
@@ -369,6 +370,10 @@ impl BoundTunnel {
         // executes full peer certificate + expiry + allowlist verification.
         config.session_storage = Arc::new(NoServerSessionStorage {});
         config.send_tls13_tickets = 0;
+        // Always advertise `PSK_ALPN` so a PSK-enabled client negotiates it
+        // even against a non-PSK server (allowing immediate mismatch rejection
+        // before dialing upstream), while non-PSK clients omit ALPN cleanly.
+        config.alpn_protocols = vec![PSK_ALPN.to_vec()];
         assert!(
             !config.ticketer.enabled(),
             "stateless TLS ticket resumption must remain disabled"
@@ -420,6 +425,9 @@ impl BoundTunnel {
         // Disable client-side session resumption so every connection performs a
         // full server certificate verification.
         config.resumption = Resumption::disabled();
+        if psk.is_some() {
+            config.alpn_protocols = vec![PSK_ALPN.to_vec()];
+        }
 
         let connector = TlsConnector::from(Arc::new(config));
         let (listener, local_addr) = bind_listener(listen)?;
@@ -589,6 +597,16 @@ async fn handle_server(
             .accept(inbound)
             .await
             .map_err(|error| format!("TLS accept handshake rejected {peer_addr}: {error}"))?;
+        let negotiated_psk = tls_in.get_ref().1.alpn_protocol() == Some(PSK_ALPN);
+        if negotiated_psk != psk.is_some() {
+            return Err(if psk.is_some() {
+                format!("PSK mode mismatch for {peer_addr}: client did not negotiate PSK ALPN")
+            } else {
+                format!(
+                    "PSK mode mismatch for {peer_addr}: client requested PSK but server has no --psk-file"
+                )
+            });
+        }
         if let Some(psk) = psk {
             verify_psk_server(&mut tls_in, psk)
                 .await
@@ -640,6 +658,14 @@ async fn handle_client(
             .connect(sni.clone(), raw_out)
             .await
             .map_err(|error| format!("TLS connect handshake failed to {upstream}: {error}"))?;
+        let negotiated_psk = tls_out.get_ref().1.alpn_protocol() == Some(PSK_ALPN);
+        if negotiated_psk != psk.is_some() {
+            return Err(if psk.is_some() {
+                format!("PSK mode mismatch to {upstream}: server did not negotiate PSK ALPN")
+            } else {
+                format!("PSK mode mismatch to {upstream}: server unexpectedly negotiated PSK ALPN")
+            });
+        }
         if let Some(psk) = psk {
             verify_psk_client(&mut tls_out, psk)
                 .await

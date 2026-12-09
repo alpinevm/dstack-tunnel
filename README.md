@@ -98,15 +98,17 @@ KMS_CONTRACT="${KMS_CONTRACT:-0xd343a3f5593b93D8056aB5D60c433622d7D65a80}"
 ETH_RPC="${ETH_RPC:-https://ethereum-rpc.publicnode.com}"
 OUT="${1:-kms-root-ca.pem}"
 
+raw_pem="$(mktemp)"
 tmp_pem="$(mktemp)"
-trap 'rm -f "$tmp_pem"' EXIT
+trap 'rm -f "$raw_pem" "$tmp_pem"' EXIT
 
 # 1. Fetch Root CA PEM from the KMS node (self-signed RA-TLS endpoint)
-curl -fsSk "$KMS_URL/prpc/GetMeta?json" | jq -er '.ca_cert' > "$tmp_pem"
+curl -fsSk "$KMS_URL/prpc/GetMeta?json" | jq -er '.ca_cert' > "$raw_pem"
 
-# 2. Require exactly one certificate, validly self-signed by its own key
-[[ "$(grep -c -- '-----BEGIN CERTIFICATE-----' "$tmp_pem")" -eq 1 ]]
-openssl verify -CAfile "$tmp_pem" -no-CApath -no-CAstore "$tmp_pem" >/dev/null
+# 2. Require exactly one PEM block, canonicalize it, and verify its self-signature
+[[ "$(grep -c -- '-----BEGIN ' "$raw_pem")" -eq 1 ]]
+openssl x509 -in "$raw_pem" -outform PEM -out "$tmp_pem"
+openssl verify -check_ss_sig -CAfile "$tmp_pem" -no-CApath -no-CAstore "$tmp_pem" >/dev/null
 
 # 3. Extract DER SubjectPublicKeyInfo and compare against on-chain DstackKms.kmsInfo()
 http_spki="0x$(openssl x509 -in "$tmp_pem" -pubkey -noout \

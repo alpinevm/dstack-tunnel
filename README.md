@@ -69,19 +69,52 @@ healthcheck:
 
 ### Obtaining the Pinned KMS Root CA
 
-Every dstack KMS exposes its Root CA publicly (no API key required) via `GET /prpc/GetMeta?json`, and Ethereum/Base KMS contracts publish the exact root `SubjectPublicKeyInfo` (`caPubkey`) on-chain via `kmsInfo()`:
+Every dstack KMS exposes its Root CA publicly (no API key required) via `GET /prpc/GetMeta?json`, and the on-chain `DstackKms` contract publishes the canonical root `SubjectPublicKeyInfo` (`caPubkey`) via `kmsInfo()`.
+
+Run the script below (requires `curl`, `jq`, `openssl`, and Foundry's `cast`) to fetch the Root CA from the KMS, verify it is a single validly self-signed certificate whose public key matches the on-chain `DstackKms` contract byte-for-byte, and write `kms-root-ca.pem` only on an exact match:
 
 ```bash
-# 1. Fetch the Root CA PEM directly from a KMS node (self-signed RA-TLS endpoint)
-curl -ks https://kms.dstack-eth-prod4.phala.network/prpc/GetMeta?json \
-  | jq -r .ca_cert > kms-root-ca.pem
+#!/usr/bin/env bash
+set -euo pipefail
 
-# 2. Cross-check its SPKI bytes against the on-chain DstackKms contract
-openssl x509 -in kms-root-ca.pem -pubkey -noout \
-  | openssl pkey -pubin -outform DER | xxd -p -c 0
-cast call --rpc-url https://ethereum-rpc.publicnode.com \
-  0xd343a3f5593b93D8056aB5D60c433622d7D65a80 \
-  "kmsInfo()(bytes,bytes,bytes,bytes)"
+# Defaults to Phala's Ethereum mainnet KMS.
+# For Base KMS, override:
+#   KMS_URL=https://kms.dstack-base-prod4.phala.network
+#   KMS_CONTRACT=0x2f83172A49584C017F2B256F0FB2Dca14126Ba9C
+#   ETH_RPC=https://base-rpc.publicnode.com
+KMS_URL="${KMS_URL:-https://kms.dstack-eth-prod4.phala.network}"
+KMS_CONTRACT="${KMS_CONTRACT:-0xd343a3f5593b93D8056aB5D60c433622d7D65a80}"
+ETH_RPC="${ETH_RPC:-https://ethereum-rpc.publicnode.com}"
+OUT="${1:-kms-root-ca.pem}"
+
+tmp_pem="$(mktemp)"
+trap 'rm -f "$tmp_pem"' EXIT
+
+# 1. Fetch Root CA PEM from the KMS node (self-signed RA-TLS endpoint)
+curl -fsSk "$KMS_URL/prpc/GetMeta?json" | jq -er '.ca_cert' > "$tmp_pem"
+
+# 2. Require exactly one certificate, validly self-signed by its own key
+[[ "$(grep -c -- '-----BEGIN CERTIFICATE-----' "$tmp_pem")" -eq 1 ]]
+openssl verify -CAfile "$tmp_pem" -no-CApath -no-CAstore "$tmp_pem" >/dev/null
+
+# 3. Extract DER SubjectPublicKeyInfo and compare against on-chain DstackKms.kmsInfo()
+http_spki="0x$(openssl x509 -in "$tmp_pem" -pubkey -noout \
+  | openssl pkey -pubin -outform DER \
+  | od -An -tx1 | tr -d ' \n')"
+onchain_spki="$(cast call --rpc-url "$ETH_RPC" "$KMS_CONTRACT" \
+  'kmsInfo()(bytes,bytes,bytes,bytes)' | sed -n '2p' | tr '[:upper:]' '[:lower:]')"
+
+if [[ "$http_spki" != "$onchain_spki" ]]; then
+  echo "MISMATCH!" >&2
+  echo "  KMS HTTP: $http_spki" >&2
+  echo "  On-chain: $onchain_spki" >&2
+  exit 1
+fi
+
+mv "$tmp_pem" "$OUT"
+echo "Verified KMS Root CA matches on-chain $KMS_CONTRACT"
+echo "  SPKI: $onchain_spki"
+echo "  Wrote $OUT"
 ```
 
 Embed the verified `kms-root-ca.pem` into your Docker Compose `configs:`.

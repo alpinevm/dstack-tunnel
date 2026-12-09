@@ -2163,7 +2163,7 @@ fn psk_parsing_validates_format_and_redacts_secrets() {
     let k2 = "0x2222222222222222222222222222222222222222222222222222222222222222";
     let k3 = "3333333333333333333333333333333333333333333333333333333333333333";
 
-    // 1 key and 2 keys (with blank lines / 0x prefix) parse cleanly and redact Debug.
+    // 1 key and 2 keys (comma- or newline-delimited, optional 0x prefix) parse cleanly and redact Debug.
     let one = TunnelPsk::parse(&format!("\n  {k1}  \n")).unwrap();
     assert_eq!(one.key_count(), 1);
     assert!(
@@ -2171,19 +2171,24 @@ fn psk_parsing_validates_format_and_redacts_secrets() {
         "Debug must redact PSK bytes"
     );
 
-    let two = TunnelPsk::parse(&format!("{k1}\n\n{k2}\n")).unwrap();
-    assert_eq!(two.key_count(), 2);
+    let two_lines = TunnelPsk::parse(&format!("{k1}\n\n{k2}\n")).unwrap();
+    assert_eq!(two_lines.key_count(), 2);
 
-    // Load from file on disk.
-    let dir = tempfile::tempdir().unwrap();
-    let psk_path = dir.path().join("tunnel.psk");
-    std::fs::write(&psk_path, format!("{k2}\n{k1}\n")).unwrap();
-    let loaded = TunnelPsk::from_file(&psk_path).unwrap();
-    assert_eq!(loaded.key_count(), 2);
+    let two_commas: TunnelPsk = format!("{k2}, {k1}").parse().unwrap();
+    assert_eq!(two_commas.key_count(), 2);
 
-    // Reject empty, >2 keys, duplicate keys, all-zero key, and malformed hex (redacting secret).
+    // Reject empty, empty comma tokens (e.g. `,k1` or `k1,`), >2 keys, duplicate keys,
+    // all-zero key, and malformed hex (redacting secret).
     assert!(matches!(
         TunnelPsk::parse("  \n\n "),
+        Err(ProxyError::InvalidPsk { .. })
+    ));
+    assert!(matches!(
+        TunnelPsk::parse(&format!(",{k1}")),
+        Err(ProxyError::InvalidPsk { .. })
+    ));
+    assert!(matches!(
+        TunnelPsk::parse(&format!("{k1},")),
         Err(ProxyError::InvalidPsk { .. })
     ));
     assert!(matches!(

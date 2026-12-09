@@ -1,8 +1,7 @@
 use std::fmt;
-use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -142,11 +141,11 @@ pub fn resolve_client_sni(
 /// Optional symmetric pre-shared key(s) authenticated over each TLS 1.3
 /// handshake via RFC 5705 `export_keying_material` + `HMAC-SHA3-256`.
 ///
-/// Accepts 1 or 2 32-byte hex keys (one per non-empty line):
-/// - Line 1 is the primary key used by `client` mode.
-/// - Optional line 2 is a secondary/previous key accepted by `server` mode for
-///   zero-downtime rotation (deploy server with `[new, old]`, deploy client
-///   with `[new]`, then drop `old` from server).
+/// Accepts 1 or 2 32-byte hex keys (comma- or newline-delimited):
+/// - Key 1 is the active key used by `client` mode.
+/// - Optional key 2 is a previous key accepted by `server` mode for
+///   zero-downtime rotation (deploy server with `new,old`, deploy client with
+///   `new`, then drop `old` from server).
 #[derive(Clone)]
 pub struct TunnelPsk {
     keys: Arc<[Zeroizing<[u8; 32]>]>,
@@ -161,45 +160,56 @@ impl fmt::Debug for TunnelPsk {
     }
 }
 
+impl FromStr for TunnelPsk {
+    type Err = ProxyError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
+    }
+}
+
 impl TunnelPsk {
-    /// Parses 1 or 2 64-char hex keys (optional `0x` prefix), ignoring blank
-    /// lines. Never includes raw key bytes in error messages.
+    /// Parses 1 or 2 64-char hex keys (optional `0x` prefix), comma- or
+    /// newline-delimited. Rejects empty comma tokens (e.g. `,key` or `key,`)
+    /// and never includes raw key bytes in error messages.
     pub fn parse(raw: &str) -> Result<Self, ProxyError> {
         let mut keys: Vec<Zeroizing<[u8; 32]>> = Vec::with_capacity(PSK_MAX_KEYS);
-        for (idx, line) in raw.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
+        for line in raw.lines() {
+            if line.trim().is_empty() {
                 continue;
             }
-            let line_no = idx + 1;
-            ensure!(
-                keys.len() < PSK_MAX_KEYS,
-                InvalidPskSnafu {
-                    detail: format!("at most {PSK_MAX_KEYS} keys are allowed"),
-                }
-            );
-            let hex_str = trimmed
-                .strip_prefix("0x")
-                .or_else(|| trimmed.strip_prefix("0X"))
-                .unwrap_or(trimmed);
-            let mut key = Zeroizing::new([0_u8; 32]);
-            hex::decode_to_slice(hex_str, key.as_mut_slice()).map_err(|_| {
-                ProxyError::InvalidPsk {
-                    detail: format!("line {line_no}: expected 64 hex characters (32-byte key)"),
-                }
-            })?;
-            ensure!(
-                *key != [0_u8; 32],
-                InvalidPskSnafu {
-                    detail: format!("line {line_no}: all-zero key is not allowed"),
-                }
-            );
-            keys.push(key);
+            for token in line.split(',') {
+                let trimmed = token.trim();
+                let key_no = keys.len() + 1;
+                ensure!(
+                    keys.len() < PSK_MAX_KEYS,
+                    InvalidPskSnafu {
+                        detail: format!("at most {PSK_MAX_KEYS} keys are allowed"),
+                    }
+                );
+                let hex_str = trimmed
+                    .strip_prefix("0x")
+                    .or_else(|| trimmed.strip_prefix("0X"))
+                    .unwrap_or(trimmed);
+                let mut key = Zeroizing::new([0_u8; 32]);
+                hex::decode_to_slice(hex_str, key.as_mut_slice()).map_err(|_| {
+                    ProxyError::InvalidPsk {
+                        detail: format!("key {key_no}: expected 64 hex characters (32-byte key)"),
+                    }
+                })?;
+                ensure!(
+                    *key != [0_u8; 32],
+                    InvalidPskSnafu {
+                        detail: format!("key {key_no}: all-zero key is not allowed"),
+                    }
+                );
+                keys.push(key);
+            }
         }
         ensure!(
             !keys.is_empty(),
             InvalidPskSnafu {
-                detail: "PSK file contains no keys".to_owned(),
+                detail: "PSK contains no keys".to_owned(),
             }
         );
         if keys.len() == 2 {
@@ -211,29 +221,6 @@ impl TunnelPsk {
             );
         }
         Ok(Self { keys: keys.into() })
-    }
-
-    /// Loads and parses a PSK file from disk, wiping the raw file bytes on drop.
-    pub fn from_file(path: &Path) -> Result<Self, ProxyError> {
-        #[cfg(unix)]
-        if let Ok(meta) = fs::metadata(path) {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = meta.permissions().mode() & 0o777;
-            if mode & 0o077 != 0 {
-                tracing::warn!(
-                    path = %path.display(),
-                    mode = format_args!("{mode:04o}"),
-                    "--psk-file is readable by group/other; prefer mode 0400"
-                );
-            }
-        }
-        let raw_bytes = Zeroizing::new(fs::read(path).map_err(|error| ProxyError::InvalidPsk {
-            detail: format!("failed to read `{}`: {error}", path.display()),
-        })?);
-        let text = std::str::from_utf8(&raw_bytes).map_err(|_| ProxyError::InvalidPsk {
-            detail: format!("`{}` is not valid UTF-8", path.display()),
-        })?;
-        Self::parse(text)
     }
 
     pub fn key_count(&self) -> usize {
@@ -603,7 +590,7 @@ async fn handle_server(
                 format!("PSK mode mismatch for {peer_addr}: client did not negotiate PSK ALPN")
             } else {
                 format!(
-                    "PSK mode mismatch for {peer_addr}: client requested PSK but server has no --psk-file"
+                    "PSK mode mismatch for {peer_addr}: client requested PSK but server has no --psk / DSTACK_TUNNEL_PSK"
                 )
             });
         }

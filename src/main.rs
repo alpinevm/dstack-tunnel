@@ -79,11 +79,12 @@ struct CommonArgs {
     #[arg(long)]
     kms_ca: PathBuf,
 
-    /// Optional path to a file containing 1 or 2 64-char hex symmetric keys
-    /// (one per line) for channel-bound `HMAC-SHA3-256` authentication on top
-    /// of TLS 1.3 mTLS (line 1 = active key, optional line 2 = rotation key).
-    #[arg(long)]
-    psk_file: Option<PathBuf>,
+    /// Optional symmetric pre-shared key(s) (1 or 2 64-char hex keys, comma-
+    /// or newline-delimited) for channel-bound `HMAC-SHA3-256` auth on top of
+    /// TLS 1.3 mTLS (key 1 = active, optional key 2 = rotation). Prefer setting
+    /// via `DSTACK_TUNNEL_PSK` env var so the key stays out of process argv.
+    #[arg(long, env = "DSTACK_TUNNEL_PSK", hide_env_values = true)]
+    psk: Option<TunnelPsk>,
 
     /// Allowed peer dstack `app_id`s (40-char hex, optional `0x` prefix).
     /// May be specified multiple times or comma-delimited.
@@ -156,6 +157,9 @@ fn validate_args(
         TunnelRole::Client => {
             resolve_client_sni(&common.upstream, sni).map_err(|error| error.to_string())?;
         }
+    }
+    if common.psk.is_none() && std::env::var_os("DSTACK_TUNNEL_PSK").is_some_and(|v| v.is_empty()) {
+        return Err("DSTACK_TUNNEL_PSK is set but empty".to_owned());
     }
     if common.health_listen == Some(common.listen) {
         return Err("--health-listen must differ from --listen".to_owned());
@@ -254,11 +258,7 @@ async fn run(
         )
     })?;
     let kms_ca = KmsRootCa::from_pem(&kms_ca_pem)?;
-    let psk = common
-        .psk_file
-        .as_deref()
-        .map(TunnelPsk::from_file)
-        .transpose()?;
+    let psk = common.psk;
     let psk_keys = psk.as_ref().map_or(0, TunnelPsk::key_count);
     let provider = default_crypto_provider();
 

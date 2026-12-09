@@ -29,6 +29,12 @@ Attested TLS 1.3 mTLS TCP tunnel between [Phala dstack](https://github.com/Dstac
 
 ## Usage
 
+Pre-built distroless (`nonroot`) container images are published to GHCR on every release:
+
+```text
+ghcr.io/alpinevm/dstack-tunnel:v0.1.0
+```
+
 ### Server CVM (`server`)
 
 Terminates inbound dstack mTLS and forwards plaintext to a local service:

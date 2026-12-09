@@ -467,7 +467,7 @@ async fn allowed_peers_proxy_traffic_bidirectionally_and_strip_root_ca() {
         "wire chain must strip the redundant KMS root CA and transmit only [leaf, app_ca]"
     );
 
-    let accept_tunnel = BoundTunnel::bind_accept(
+    let accept_tunnel = BoundTunnel::bind_server(
         "127.0.0.1:0".parse().unwrap(),
         echo_addr.to_string(),
         kms_ca.clone(),
@@ -492,7 +492,7 @@ async fn allowed_peers_proxy_traffic_bidirectionally_and_strip_root_ca() {
     .unwrap();
     assert_eq!(client_id, api_app);
 
-    let connect_tunnel = BoundTunnel::bind_connect(
+    let connect_tunnel = BoundTunnel::bind_client(
         "127.0.0.1:0".parse().unwrap(),
         accept_addr.to_string(),
         "1111111111111111111111111111111111111111-5434s.dstack.example",
@@ -551,7 +551,7 @@ async fn rejects_disallowed_app_id_signed_by_same_kms_without_touching_upstream(
     ))
     .await
     .unwrap();
-    let accept_tunnel = BoundTunnel::bind_accept(
+    let accept_tunnel = BoundTunnel::bind_server(
         "127.0.0.1:0".parse().unwrap(),
         echo_addr.to_string(),
         kms_ca.clone(),
@@ -574,7 +574,7 @@ async fn rejects_disallowed_app_id_signed_by_same_kms_without_touching_upstream(
     ))
     .await
     .unwrap();
-    let connect_tunnel = BoundTunnel::bind_connect(
+    let connect_tunnel = BoundTunnel::bind_client(
         "127.0.0.1:0".parse().unwrap(),
         accept_addr.to_string(),
         "postgres.dstack.local",
@@ -630,7 +630,7 @@ async fn connect_rejects_server_with_unexpected_app_id() {
     ))
     .await
     .unwrap();
-    let accept_tunnel = BoundTunnel::bind_accept(
+    let accept_tunnel = BoundTunnel::bind_server(
         "127.0.0.1:0".parse().unwrap(),
         echo_addr.to_string(),
         kms_ca.clone(),
@@ -653,7 +653,7 @@ async fn connect_rejects_server_with_unexpected_app_id() {
     ))
     .await
     .unwrap();
-    let connect_tunnel = BoundTunnel::bind_connect(
+    let connect_tunnel = BoundTunnel::bind_client(
         "127.0.0.1:0".parse().unwrap(),
         accept_addr.to_string(),
         "postgres.dstack.local",
@@ -701,7 +701,7 @@ async fn live_cert_rotation_presents_new_cert_on_wire_and_disables_resumption() 
     ))
     .await
     .unwrap();
-    let accept_tunnel = BoundTunnel::bind_accept(
+    let accept_tunnel = BoundTunnel::bind_server(
         "127.0.0.1:0".parse().unwrap(),
         echo_addr.to_string(),
         kms_ca.clone(),
@@ -965,7 +965,7 @@ async fn preauth_handshake_saturation_does_not_starve_authenticated_connections(
     ))
     .await
     .unwrap();
-    let accept_tunnel = BoundTunnel::bind_accept(
+    let accept_tunnel = BoundTunnel::bind_server(
         "127.0.0.1:0".parse().unwrap(),
         echo_addr.to_string(),
         kms_ca.clone(),
@@ -994,7 +994,7 @@ async fn preauth_handshake_saturation_does_not_starve_authenticated_connections(
     ))
     .await
     .unwrap();
-    let connect_tunnel = BoundTunnel::bind_connect(
+    let connect_tunnel = BoundTunnel::bind_client(
         "127.0.0.1:0".parse().unwrap(),
         accept_addr.to_string(),
         "postgres.dstack.local",
@@ -1095,7 +1095,7 @@ async fn health_endpoint_tracks_cert_expiry_without_dialing_upstream() {
 
     let shutdown = CancellationToken::new();
     let (echo_addr, echo_conns) = spawn_echo_server(shutdown.clone()).await;
-    let tunnel = BoundTunnel::bind_connect(
+    let tunnel = BoundTunnel::bind_client(
         "127.0.0.1:0".parse().unwrap(),
         echo_addr.to_string(),
         "postgres.dstack.local",
@@ -1222,7 +1222,7 @@ async fn half_close_delivers_server_response_after_client_eof() {
     ))
     .await
     .unwrap();
-    let accept_tunnel = BoundTunnel::bind_accept(
+    let accept_tunnel = BoundTunnel::bind_server(
         "127.0.0.1:0".parse().unwrap(),
         upstream_addr.to_string(),
         kms_ca.clone(),
@@ -1245,7 +1245,7 @@ async fn half_close_delivers_server_response_after_client_eof() {
     ))
     .await
     .unwrap();
-    let connect_tunnel = BoundTunnel::bind_connect(
+    let connect_tunnel = BoundTunnel::bind_client(
         "127.0.0.1:0".parse().unwrap(),
         accept_addr.to_string(),
         "postgres.dstack.local",
@@ -1291,7 +1291,7 @@ async fn rejects_ip_literal_sni_and_zero_tuning_limits() {
     .unwrap();
 
     // IP literal SNI must be rejected because gateway routing requires DNS SNI.
-    let err = BoundTunnel::bind_connect(
+    let err = BoundTunnel::bind_client(
         "127.0.0.1:0".parse().unwrap(),
         "127.0.0.1:5432".to_owned(),
         "127.0.0.1",
@@ -1328,7 +1328,7 @@ async fn rejects_ip_literal_sni_and_zero_tuning_limits() {
             ..Default::default()
         },
     ] {
-        let err = BoundTunnel::bind_connect(
+        let err = BoundTunnel::bind_client(
             "127.0.0.1:0".parse().unwrap(),
             "127.0.0.1:5432".to_owned(),
             "postgres.dstack.local",
@@ -1773,7 +1773,7 @@ async fn connect_disables_client_resumption_against_ticket_issuing_server() {
     .unwrap();
 
     // Intentionally configure a TLS 1.3 server WITH stateless tickets enabled
-    // to prove `BoundTunnel::bind_connect` (`Resumption::disabled()`) ignores
+    // to prove `BoundTunnel::bind_client` (`Resumption::disabled()`) ignores
     // tickets and performs a full handshake on every connection.
     let verifier = Arc::new(
         DstackPeerVerifier::new(kms_ca.clone(), [api_app], Arc::clone(&provider)).unwrap(),
@@ -1803,7 +1803,7 @@ async fn connect_disables_client_resumption_against_ticket_issuing_server() {
     });
 
     let shutdown = CancellationToken::new();
-    let connect_tunnel = BoundTunnel::bind_connect(
+    let connect_tunnel = BoundTunnel::bind_client(
         "127.0.0.1:0".parse().unwrap(),
         server_addr.to_string(),
         "postgres.dstack.local",

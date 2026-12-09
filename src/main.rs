@@ -44,12 +44,12 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Terminate inbound dstack mTLS and forward plaintext to a local upstream.
-    Accept {
+    Server {
         #[command(flatten)]
         common: CommonArgs,
     },
     /// Accept local plaintext connections and forward over outbound dstack mTLS.
-    Connect {
+    Client {
         #[command(flatten)]
         common: CommonArgs,
         /// DNS TLS SNI sent to the dstack gateway (e.g. `<app-id>-5434s.<domain>`).
@@ -111,7 +111,7 @@ struct CommonArgs {
     #[arg(long, default_value_t = 256)]
     max_connections: usize,
 
-    /// Maximum concurrent in-flight pre-auth TLS handshakes in `accept` mode (`1..=65536`).
+    /// Maximum concurrent in-flight pre-auth TLS handshakes in `server` mode (`1..=65536`).
     #[arg(long, default_value_t = 64)]
     max_handshakes: usize,
 
@@ -201,8 +201,8 @@ fn validate_args(common: &CommonArgs, sni: Option<&str>) -> Result<Duration, Str
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let (common, role, sni) = match cli.command {
-        Command::Accept { common } => (common, TunnelRole::Server, None),
-        Command::Connect { common, sni } => (common, TunnelRole::Client, Some(sni)),
+        Command::Server { common } => (common, TunnelRole::Server, None),
+        Command::Client { common, sni } => (common, TunnelRole::Client, Some(sni)),
         Command::Probe { addr } => {
             probe_health(addr, Duration::from_secs(2))?;
             return Ok(());
@@ -280,7 +280,7 @@ async fn run(
     };
 
     let tunnel = match sni {
-        None => BoundTunnel::bind_accept(
+        None => BoundTunnel::bind_server(
             common.listen,
             common.upstream.clone(),
             kms_ca,
@@ -289,7 +289,7 @@ async fn run(
             provider,
             tuning,
         )?,
-        Some(sni) => BoundTunnel::bind_connect(
+        Some(sni) => BoundTunnel::bind_client(
             common.listen,
             common.upstream.clone(),
             &sni,

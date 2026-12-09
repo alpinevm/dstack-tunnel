@@ -90,12 +90,12 @@ pub fn validate_upstream(upstream: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Shared runtime limits and timeouts for both `accept` and `connect` tunnels.
+/// Shared runtime limits and timeouts for both `server` and `client` tunnels.
 #[derive(Debug, Clone, Copy)]
 pub struct TunnelTuning {
     /// Maximum concurrent authenticated proxied connections.
     pub max_connections: usize,
-    /// Maximum concurrent in-flight pre-auth TLS handshakes (`accept` mode).
+    /// Maximum concurrent in-flight pre-auth TLS handshakes (`server` mode).
     pub max_handshakes: usize,
     /// Deadline for completing a TLS handshake.
     pub handshake_timeout: Duration,
@@ -162,11 +162,11 @@ pub struct BoundTunnel {
 }
 
 enum TunnelMode {
-    Accept {
+    Server {
         acceptor: TlsAcceptor,
         upstream: String,
     },
-    Connect {
+    Client {
         connector: TlsConnector,
         upstream: String,
         sni: ServerName<'static>,
@@ -181,11 +181,11 @@ enum ConnFailure {
 }
 
 impl BoundTunnel {
-    /// Binds an inbound mTLS terminator (`accept` mode): terminates TLS 1.3
+    /// Binds an inbound mTLS terminator (`server` mode): terminates TLS 1.3
     /// mTLS from allowed dstack peer apps (with session resumption disabled so
     /// every connection runs full certificate verification) and forwards
     /// plaintext to `upstream`.
-    pub fn bind_accept(
+    pub fn bind_server(
         listen: SocketAddr,
         upstream: String,
         kms_ca: KmsRootCa,
@@ -222,16 +222,16 @@ impl BoundTunnel {
         Ok(Self {
             listener,
             local_addr,
-            mode: TunnelMode::Accept { acceptor, upstream },
+            mode: TunnelMode::Server { acceptor, upstream },
             tuning,
         })
     }
 
-    /// Binds an outbound mTLS initiator (`connect` mode): accepts plaintext
+    /// Binds an outbound mTLS initiator (`client` mode): accepts plaintext
     /// connections on `listen`, dials `upstream` over TLS 1.3 mTLS with DNS SNI
     /// `sni` (with session resumption disabled), and verifies the peer against
     /// `kms_ca` + `allowed_apps`.
-    pub fn bind_connect(
+    pub fn bind_client(
         listen: SocketAddr,
         upstream: String,
         sni: &str,
@@ -271,7 +271,7 @@ impl BoundTunnel {
         Ok(Self {
             listener,
             local_addr,
-            mode: TunnelMode::Connect {
+            mode: TunnelMode::Client {
                 connector,
                 upstream,
                 sni: server_name,
@@ -291,16 +291,16 @@ impl BoundTunnel {
         let conn_permits = Arc::new(Semaphore::new(self.tuning.max_connections));
         let handshake_permits = Arc::new(Semaphore::new(self.tuning.max_handshakes));
         let mode = Arc::new(self.mode);
-        let is_accept_mode = matches!(*mode, TunnelMode::Accept { .. });
+        let is_server_mode = matches!(*mode, TunnelMode::Server { .. });
         let mut active = tokio::task::JoinSet::new();
 
         loop {
-            // In `accept` mode, gate accept() on the dedicated pre-auth
+            // In `server` mode, gate accept() on the dedicated pre-auth
             // handshake semaphore so stalled/unauthenticated internet traffic
             // can never starve authenticated upstream slots (`conn_permits`).
-            // In `connect` mode (trusted local callers), gate directly on
+            // In `client` mode (trusted local callers), gate directly on
             // `conn_permits`.
-            let accept_semaphore = if is_accept_mode {
+            let accept_semaphore = if is_server_mode {
                 Arc::clone(&handshake_permits)
             } else {
                 Arc::clone(&conn_permits)
@@ -353,8 +353,8 @@ impl BoundTunnel {
             let tuning = self.tuning;
             active.spawn(async move {
                 let result = match mode.as_ref() {
-                    TunnelMode::Accept { acceptor, upstream } => {
-                        handle_accept(
+                    TunnelMode::Server { acceptor, upstream } => {
+                        handle_server(
                             inbound,
                             peer_addr,
                             acceptor,
@@ -365,13 +365,13 @@ impl BoundTunnel {
                         )
                         .await
                     }
-                    TunnelMode::Connect {
+                    TunnelMode::Client {
                         connector,
                         upstream,
                         sni,
                     } => {
                         let _conn_permit = permit;
-                        handle_connect(inbound, connector, upstream, sni, tuning).await
+                        handle_client(inbound, connector, upstream, sni, tuning).await
                     }
                 };
                 match result {
@@ -410,7 +410,7 @@ impl BoundTunnel {
     }
 }
 
-async fn handle_accept(
+async fn handle_server(
     inbound: TcpStream,
     peer_addr: SocketAddr,
     acceptor: &TlsAcceptor,
@@ -452,7 +452,7 @@ async fn handle_accept(
     relay(&mut tls_in, &mut out).await
 }
 
-async fn handle_connect(
+async fn handle_client(
     mut inbound: TcpStream,
     connector: &TlsConnector,
     upstream: &str,

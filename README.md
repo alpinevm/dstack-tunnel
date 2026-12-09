@@ -10,7 +10,7 @@ Attested TLS 1.3 mTLS TCP tunnel between [Phala dstack](https://github.com/Dstac
   Client CVM (app_id = B)                                      Server CVM (app_id = A)
 ┌─────────────────────────────┐                              ┌─────────────────────────────┐
 │ app ──TCP──► dstack-tunnel  │  TLS 1.3 mTLS (SNI: -5434s)  │  dstack-tunnel ──TCP──► svc │
-│  (plaintext)  (connect)     ├─────────────────────────────►│    (accept)     (plaintext) │
+│  (plaintext)   (client)     ├─────────────────────────────►│    (server)     (plaintext) │
 │                   │         │  peer verified:              │        │                    │
 │            /var/run/        │   • pinned KMS Root CA       │   /var/run/                 │
 │            dstack.sock      │   • app_id ∈ allowlist       │   dstack.sock               │
@@ -28,12 +28,12 @@ Attested TLS 1.3 mTLS TCP tunnel between [Phala dstack](https://github.com/Dstac
 
 ## Usage
 
-### Server CVM (`accept`)
+### Server CVM (`server`)
 
 Terminates inbound dstack mTLS and forwards plaintext to a local service:
 
 ```bash
-dstack-tunnel accept \
+dstack-tunnel server \
   --listen 0.0.0.0:5434 \
   --upstream postgres:5432 \
   --kms-ca /etc/dstack/kms-root-ca.pem \
@@ -43,12 +43,12 @@ dstack-tunnel accept \
 
 Expose port `5434` in Docker Compose; the dstack gateway automatically routes TLS SNI `<server-app-id>-5434s.<dstack-domain>` straight through undecrypted (no PROXY protocol).
 
-### Client CVM (`connect`)
+### Client CVM (`client`)
 
 Accepts local plaintext connections and forwards over outbound dstack mTLS:
 
 ```bash
-dstack-tunnel connect \
+dstack-tunnel client \
   --listen 0.0.0.0:5432 \
   --upstream 1111111111111111111111111111111111111111-5434s.dstack-prod.phala.network:443 \
   --sni 1111111111111111111111111111111111111111-5434s.dstack-prod.phala.network \

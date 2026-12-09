@@ -154,10 +154,10 @@ impl KmsRootCa {
 /// Root CA and an explicit allowlist of peer `AppId`s.
 ///
 /// Used symmetrically for both directions of mTLS:
-/// - On `accept`, implements [`ClientCertVerifier`] requiring explicit leaf
-///   `EKU_CLIENT_AUTH` and `digitalSignature`.
-/// - On `connect`, implements [`ServerCertVerifier`] requiring explicit leaf
-///   `EKU_SERVER_AUTH` and `digitalSignature`.
+/// - In `server` mode, implements [`ClientCertVerifier`] requiring explicit
+///   leaf `EKU_CLIENT_AUTH` and `digitalSignature`.
+/// - In `client` mode, implements [`ServerCertVerifier`] requiring explicit
+///   leaf `EKU_SERVER_AUTH` and `digitalSignature`.
 #[derive(Debug)]
 pub struct DstackPeerVerifier {
     kms_ca: KmsRootCa,

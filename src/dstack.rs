@@ -372,8 +372,8 @@ impl ActiveCert {
 }
 
 /// Lock-free certificate resolver backed by [`ArcSwap`], serving both TLS
-/// server (`accept`) and client (`connect`) handshakes while a background task
-/// rotates KMS certificates on a decoupled schedule before expiry.
+/// server and client handshakes while a background task rotates KMS
+/// certificates on a decoupled schedule before expiry.
 #[derive(Debug)]
 pub struct LiveCertResolver {
     current: ArcSwap<ActiveCert>,

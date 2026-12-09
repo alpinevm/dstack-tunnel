@@ -552,7 +552,7 @@ async fn bench_dstack_tunnel(echo_addr: SocketAddr) -> BenchResults {
 
     let mut accept_proc: Child = Command::new(&bin)
         .args([
-            "accept",
+            "server",
             "--listen",
             &accept_addr.to_string(),
             "--upstream",
@@ -579,7 +579,7 @@ async fn bench_dstack_tunnel(echo_addr: SocketAddr) -> BenchResults {
 
     let mut connect_proc: Child = Command::new(&bin)
         .args([
-            "connect",
+            "client",
             "--listen",
             &connect_addr.to_string(),
             "--upstream",

@@ -53,7 +53,6 @@ enum Command {
         #[command(flatten)]
         common: CommonArgs,
         /// DNS TLS SNI sent to the dstack gateway (e.g. `<app-id>-5434s.<domain>`).
-        /// Must be supplied on the measured command line (no env fallback).
         #[arg(long)]
         sni: String,
     },
@@ -65,10 +64,6 @@ enum Command {
 }
 
 /// Trust-policy and runtime arguments.
-///
-/// Security-sensitive arguments (`--listen`, `--upstream`, `--kms-ca`,
-/// `--allow-app`, `--dstack-socket`, `--sni`) intentionally have NO `env =`
-/// fallback so they can only originate from the Safe-measured compose `command:`.
 #[derive(Debug, Args)]
 struct CommonArgs {
     /// Local address to listen on (e.g. `0.0.0.0:5434` or `127.0.0.1:5432`).

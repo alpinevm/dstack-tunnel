@@ -7,14 +7,14 @@ Attested TLS 1.3 mTLS TCP tunnel between [Phala dstack](https://github.com/Dstac
 ## How It Works
 
 ```text
-  Client CVM (app_id = B)                                 Server CVM (app_id = A)
-┌───────────────────────────┐                          ┌────────────────────────────┐
-│ app ──TCP──► dstack-tunnel│  TLS 1.3 mTLS (SNI: -5434s)  │dstack-tunnel ──TCP──► svc │
-│  (plaintext)  (connect)   ├─────────────────────────►│  (accept)     (plaintext)  │
-│                   │       │  peer verified:          │      │                     │
-│            /var/run/      │   • pinned KMS Root CA   │ /var/run/                  │
-│            dstack.sock    │   • app_id ∈ allowlist   │ dstack.sock                │
-└───────────────────────────┘                          └────────────────────────────┘
+  Client CVM (app_id = B)                                      Server CVM (app_id = A)
+┌─────────────────────────────┐                              ┌─────────────────────────────┐
+│ app ──TCP──► dstack-tunnel  │  TLS 1.3 mTLS (SNI: -5434s)  │  dstack-tunnel ──TCP──► svc │
+│  (plaintext)  (connect)     ├─────────────────────────────►│    (accept)     (plaintext) │
+│                   │         │  peer verified:              │        │                    │
+│            /var/run/        │   • pinned KMS Root CA       │   /var/run/                 │
+│            dstack.sock      │   • app_id ∈ allowlist       │   dstack.sock               │
+└─────────────────────────────┘                              └─────────────────────────────┘
 ```
 
 1. **Zero static tunnel keys:** Each side obtains ephemeral P-256 keys and KMS-signed certificates directly from `/var/run/dstack.sock` (`POST /GetTlsKey`), rotated lock-free (`ArcSwap`) in the background (default 24h TTL, 1h refresh cadence).
@@ -22,8 +22,7 @@ Attested TLS 1.3 mTLS TCP tunnel between [Phala dstack](https://github.com/Dstac
    - Anchors trust exclusively in a pinned KMS Root CA (`--kms-ca`). Handles dstack KMS self-signed root re-issuance by matching `(subject_dn, SPKI)` rather than raw root DER bytes, while stripping the redundant root off the wire (`[leaf, app_ca]`).
    - Enforces exact 2-tier path `leaf -> app_ca -> kms_root` via `rustls-webpki`, checking `app_ca` `KeyUsage::keyCertSign`, leaf `KeyUsage::digitalSignature`, explicit leaf EKU (`serverAuth` / `clientAuth`), and unique primitive universal `OCTET STRING` dstack RA-TLS extensions (`PHALA_RATLS_CERT_USAGE` = `"app:ca"` / `"app:custom"`, `PHALA_RATLS_APP_ID` matching across App CA and leaf and present in `--allow-app`).
 3. **Hardened proxy & lifecycle:**
-   - **TLS 1.3 only**, session resumption completely disabled on both client and server so every new connection runs full certificate + expiry + allowlist verification.
-   - **No `env` fallback on trust-policy flags** (`--listen`, `--upstream`, `--kms-ca`, `--allow-app`, `--dstack-socket`, `--sni`) so policy can only come from the measured Docker Compose `command:`.
+   - **TLS 1.3 only**, session resumption disabled on both client and server so every new TCP connection runs full certificate + expiry + allowlist verification (existing long-lived pooled connections stay open uninterrupted, including across certificate rotations).
    - **Pre-auth DoS isolation:** Separate `max_handshakes` and `max_connections` semaphores with fail-fast `try_acquire_owned()` backpressure — stalled internet sockets cannot starve authenticated streams, and total live sockets/tasks stay strictly bounded by `max_connections + max_handshakes`.
    - **Local readiness endpoint (`--health-listen` + `probe`):** Reports `200 OK` / `503 Service Unavailable` based on live certificate validity (`not_before <= now < not_after`) without dialing upstream.
 

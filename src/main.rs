@@ -13,10 +13,10 @@ use dstack_tunnel::dstack::{
     MIN_CERT_TTL_SECS, TunnelRole,
 };
 use dstack_tunnel::proxy::{
-    BoundHealthServer, BoundTunnel, TunnelTuning, probe_health, validate_upstream,
+    BoundHealthServer, BoundTunnel, TunnelTuning, probe_health, resolve_client_sni,
+    validate_upstream,
 };
 use dstack_tunnel::verifier::KmsRootCa;
-use rustls::pki_types::DnsName;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
@@ -52,9 +52,10 @@ enum Command {
     Client {
         #[command(flatten)]
         common: CommonArgs,
-        /// DNS TLS SNI sent to the dstack gateway (e.g. `<app-id>-5434s.<domain>`).
+        /// Optional TLS DNS SNI override (defaults to the hostname in `--upstream`;
+        /// required when `--upstream` is an IP literal).
         #[arg(long)]
-        sni: String,
+        sni: Option<String>,
     },
     /// Probe a local `--health-listen` HTTP readiness endpoint (for Docker healthchecks).
     Probe {
@@ -136,13 +137,19 @@ struct CommonArgs {
     log_level: String,
 }
 
-fn validate_args(common: &CommonArgs, sni: Option<&str>) -> Result<Duration, String> {
-    validate_upstream(&common.upstream)
-        .map_err(|detail| format!("invalid --upstream `{}`: {detail}", common.upstream))?;
-    if let Some(sni) = sni {
-        DnsName::try_from(sni.to_owned()).map_err(|error| {
-            format!("invalid --sni `{sni}` (must be a DNS hostname, not an IP literal): {error}")
-        })?;
+fn validate_args(
+    common: &CommonArgs,
+    role: TunnelRole,
+    sni: Option<&str>,
+) -> Result<Duration, String> {
+    match role {
+        TunnelRole::Server => {
+            validate_upstream(&common.upstream)
+                .map_err(|detail| format!("invalid --upstream `{}`: {detail}", common.upstream))?;
+        }
+        TunnelRole::Client => {
+            resolve_client_sni(&common.upstream, sni).map_err(|error| error.to_string())?;
+        }
     }
     if common.health_listen == Some(common.listen) {
         return Err("--health-listen must differ from --listen".to_owned());
@@ -202,14 +209,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let (common, role, sni) = match cli.command {
         Command::Server { common } => (common, TunnelRole::Server, None),
-        Command::Client { common, sni } => (common, TunnelRole::Client, Some(sni)),
+        Command::Client { common, sni } => (common, TunnelRole::Client, sni),
         Command::Probe { addr } => {
             probe_health(addr, Duration::from_secs(2))?;
             return Ok(());
         }
     };
 
-    let refresh_interval = validate_args(&common, sni.as_deref())?;
+    let refresh_interval = validate_args(&common, role, sni.as_deref())?;
     let drain_grace = Duration::from_secs(common.drain_grace_secs);
     let worker_threads = common.worker_threads.unwrap_or_else(|| {
         std::thread::available_parallelism().map_or(2, |cpus| cpus.get().min(8))
@@ -279,8 +286,8 @@ async fn run(
         drain_grace: Duration::from_secs(common.drain_grace_secs),
     };
 
-    let tunnel = match sni {
-        None => BoundTunnel::bind_server(
+    let tunnel = match role {
+        TunnelRole::Server => BoundTunnel::bind_server(
             common.listen,
             common.upstream.clone(),
             kms_ca,
@@ -289,10 +296,10 @@ async fn run(
             provider,
             tuning,
         )?,
-        Some(sni) => BoundTunnel::bind_client(
+        TunnelRole::Client => BoundTunnel::bind_client(
             common.listen,
             common.upstream.clone(),
-            &sni,
+            sni.as_deref(),
             kms_ca,
             common.allow_apps.iter().copied(),
             Arc::clone(&resolver),

@@ -51,11 +51,12 @@ Accepts local plaintext connections and forwards over outbound dstack mTLS:
 dstack-tunnel client \
   --listen 0.0.0.0:5432 \
   --upstream 1111111111111111111111111111111111111111-5434s.dstack-prod.phala.network:443 \
-  --sni 1111111111111111111111111111111111111111-5434s.dstack-prod.phala.network \
   --kms-ca /etc/dstack/kms-root-ca.pem \
   --allow-app 1111111111111111111111111111111111111111 \
   --health-listen 127.0.0.1:15432
 ```
+
+TLS SNI defaults to the hostname in `--upstream`. Pass `--sni <hostname>` only if `--upstream` is an IP address or local port-forward.
 
 ### Container Healthcheck (`probe`)
 

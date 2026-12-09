@@ -57,9 +57,9 @@ pub enum ProxyError {
     },
 }
 
-/// Validates that `upstream` has the form `<host>:<port>` (or `[<ipv6>]:<port>`)
-/// with a non-empty host and a port in `1..=65535`.
-pub fn validate_upstream(upstream: &str) -> Result<(), String> {
+/// Parses `upstream` in `<host>:<port>` (or `[<ipv6>]:<port>`) form and
+/// returns `(host, port)` with a non-empty host and a port in `1..=65535`.
+pub fn parse_upstream(upstream: &str) -> Result<(&str, u16), String> {
     if upstream.is_empty() || upstream.chars().any(char::is_whitespace) {
         return Err("must be a non-empty host:port without whitespace".to_owned());
     }
@@ -80,14 +80,46 @@ pub fn validate_upstream(upstream: &str) -> Result<(), String> {
         }
         (host, port)
     };
-    let _ = host;
     let port: u16 = port_str
         .parse()
         .map_err(|_| format!("invalid port `{port_str}`"))?;
     if port == 0 {
         return Err("port must be between 1 and 65535".to_owned());
     }
-    Ok(())
+    Ok((host, port))
+}
+
+/// Validates that `upstream` has the form `<host>:<port>` (or `[<ipv6>]:<port>`)
+/// with a non-empty host and a port in `1..=65535`.
+pub fn validate_upstream(upstream: &str) -> Result<(), String> {
+    parse_upstream(upstream).map(|_| ())
+}
+
+/// Resolves the TLS DNS SNI for `client` mode: uses `sni` when explicitly
+/// provided, otherwise derives the hostname from `upstream` (rejecting IP
+/// literals unless an explicit DNS `--sni` override is supplied).
+pub fn resolve_client_sni(
+    upstream: &str,
+    sni: Option<&str>,
+) -> Result<DnsName<'static>, ProxyError> {
+    let (host, _) = parse_upstream(upstream).map_err(|detail| ProxyError::InvalidUpstream {
+        upstream: upstream.to_owned(),
+        detail,
+    })?;
+    match sni {
+        Some(explicit) => {
+            DnsName::try_from(explicit.to_owned()).map_err(|error| ProxyError::InvalidSni {
+                sni: explicit.to_owned(),
+                detail: format!("must be a valid DNS hostname (IP literals are rejected): {error}"),
+            })
+        }
+        None => DnsName::try_from(host.to_owned()).map_err(|error| ProxyError::InvalidSni {
+            sni: host.to_owned(),
+            detail: format!(
+                "upstream host is not a valid DNS hostname; pass `--sni <hostname>` when dialing an IP literal: {error}"
+            ),
+        }),
+    }
 }
 
 /// Shared runtime limits and timeouts for both `server` and `client` tunnels.
@@ -229,12 +261,13 @@ impl BoundTunnel {
 
     /// Binds an outbound mTLS initiator (`client` mode): accepts plaintext
     /// connections on `listen`, dials `upstream` over TLS 1.3 mTLS with DNS SNI
-    /// `sni` (with session resumption disabled), and verifies the peer against
-    /// `kms_ca` + `allowed_apps`.
+    /// (defaulting to the hostname from `upstream` when `sni` is `None`, with
+    /// session resumption disabled), and verifies the peer against `kms_ca` +
+    /// `allowed_apps`.
     pub fn bind_client(
         listen: SocketAddr,
         upstream: String,
-        sni: &str,
+        sni: Option<&str>,
         kms_ca: KmsRootCa,
         allowed_apps: impl IntoIterator<Item = AppId>,
         cert_resolver: Arc<LiveCertResolver>,
@@ -242,15 +275,7 @@ impl BoundTunnel {
         tuning: TunnelTuning,
     ) -> Result<Self, ProxyError> {
         tuning.validate()?;
-        validate_upstream(&upstream).map_err(|detail| ProxyError::InvalidUpstream {
-            upstream: upstream.clone(),
-            detail,
-        })?;
-        let dns_name =
-            DnsName::try_from(sni.to_owned()).map_err(|error| ProxyError::InvalidSni {
-                sni: sni.to_owned(),
-                detail: format!("must be a valid DNS hostname (IP literals are rejected): {error}"),
-            })?;
+        let dns_name = resolve_client_sni(&upstream, sni)?;
         let server_name = ServerName::DnsName(dns_name);
         let verifier = Arc::new(
             DstackPeerVerifier::new(kms_ca, allowed_apps, Arc::clone(&provider))

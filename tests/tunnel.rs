@@ -11,7 +11,8 @@ use dstack_tunnel::dstack::{
     DstackCertFetcher, DstackError, GetTlsKeyResponse, LiveCertResolver, TunnelRole,
 };
 use dstack_tunnel::proxy::{
-    BoundHealthServer, BoundTunnel, ProxyError, TunnelTuning, probe_health, validate_upstream,
+    BoundHealthServer, BoundTunnel, ProxyError, TunnelTuning, probe_health, resolve_client_sni,
+    validate_upstream,
 };
 use dstack_tunnel::verifier::{
     APP_CA_USAGE, APP_CUSTOM_USAGE, DstackPeerVerifier, KmsRootCa, PHALA_RATLS_APP_ID_OID,
@@ -495,7 +496,7 @@ async fn allowed_peers_proxy_traffic_bidirectionally_and_strip_root_ca() {
     let connect_tunnel = BoundTunnel::bind_client(
         "127.0.0.1:0".parse().unwrap(),
         accept_addr.to_string(),
-        "1111111111111111111111111111111111111111-5434s.dstack.example",
+        Some("1111111111111111111111111111111111111111-5434s.dstack.example"),
         kms_ca,
         [pg_app],
         client_resolver,
@@ -577,7 +578,7 @@ async fn rejects_disallowed_app_id_signed_by_same_kms_without_touching_upstream(
     let connect_tunnel = BoundTunnel::bind_client(
         "127.0.0.1:0".parse().unwrap(),
         accept_addr.to_string(),
-        "postgres.dstack.local",
+        Some("postgres.dstack.local"),
         kms_ca,
         [pg_app],
         rogue_resolver,
@@ -656,7 +657,7 @@ async fn connect_rejects_server_with_unexpected_app_id() {
     let connect_tunnel = BoundTunnel::bind_client(
         "127.0.0.1:0".parse().unwrap(),
         accept_addr.to_string(),
-        "postgres.dstack.local",
+        Some("postgres.dstack.local"),
         kms_ca,
         [pg_app],
         client_resolver,
@@ -997,7 +998,7 @@ async fn preauth_handshake_saturation_does_not_starve_authenticated_connections(
     let connect_tunnel = BoundTunnel::bind_client(
         "127.0.0.1:0".parse().unwrap(),
         accept_addr.to_string(),
-        "postgres.dstack.local",
+        Some("postgres.dstack.local"),
         kms_ca,
         [pg_app],
         client_resolver,
@@ -1098,7 +1099,7 @@ async fn health_endpoint_tracks_cert_expiry_without_dialing_upstream() {
     let tunnel = BoundTunnel::bind_client(
         "127.0.0.1:0".parse().unwrap(),
         echo_addr.to_string(),
-        "postgres.dstack.local",
+        Some("postgres.dstack.local"),
         kms_ca,
         [pg_app],
         Arc::clone(&resolver),
@@ -1248,7 +1249,7 @@ async fn half_close_delivers_server_response_after_client_eof() {
     let connect_tunnel = BoundTunnel::bind_client(
         "127.0.0.1:0".parse().unwrap(),
         accept_addr.to_string(),
-        "postgres.dstack.local",
+        Some("postgres.dstack.local"),
         kms_ca,
         [pg_app],
         client_resolver,
@@ -1290,11 +1291,11 @@ async fn rejects_ip_literal_sni_and_zero_tuning_limits() {
     .await
     .unwrap();
 
-    // IP literal SNI must be rejected because gateway routing requires DNS SNI.
+    // Explicit IP literal SNI must be rejected because gateway routing requires DNS SNI.
     let err = BoundTunnel::bind_client(
         "127.0.0.1:0".parse().unwrap(),
         "127.0.0.1:5432".to_owned(),
-        "127.0.0.1",
+        Some("127.0.0.1"),
         kms_ca.clone(),
         [pg_app],
         Arc::clone(&client_resolver),
@@ -1304,6 +1305,35 @@ async fn rejects_ip_literal_sni_and_zero_tuning_limits() {
     .err()
     .unwrap();
     assert!(matches!(err, ProxyError::InvalidSni { .. }));
+
+    // IP literal upstream without explicit `--sni` must also be rejected.
+    let err = BoundTunnel::bind_client(
+        "127.0.0.1:0".parse().unwrap(),
+        "127.0.0.1:5432".to_owned(),
+        None,
+        kms_ca.clone(),
+        [pg_app],
+        Arc::clone(&client_resolver),
+        Arc::clone(&provider),
+        TunnelTuning::default(),
+    )
+    .err()
+    .unwrap();
+    assert!(matches!(err, ProxyError::InvalidSni { .. }));
+
+    // DNS hostname upstream without explicit `--sni` derives SNI automatically.
+    let derived = BoundTunnel::bind_client(
+        "127.0.0.1:0".parse().unwrap(),
+        "1111111111111111111111111111111111111111-5434s.dstack.example:443".to_owned(),
+        None,
+        kms_ca.clone(),
+        [pg_app],
+        Arc::clone(&client_resolver),
+        Arc::clone(&provider),
+        TunnelTuning::default(),
+    )
+    .unwrap();
+    drop(derived);
 
     // Zero limits/timeouts must be rejected.
     for bad in [
@@ -1331,7 +1361,7 @@ async fn rejects_ip_literal_sni_and_zero_tuning_limits() {
         let err = BoundTunnel::bind_client(
             "127.0.0.1:0".parse().unwrap(),
             "127.0.0.1:5432".to_owned(),
-            "postgres.dstack.local",
+            Some("postgres.dstack.local"),
             kms_ca.clone(),
             [pg_app],
             Arc::clone(&client_resolver),
@@ -1806,7 +1836,7 @@ async fn connect_disables_client_resumption_against_ticket_issuing_server() {
     let connect_tunnel = BoundTunnel::bind_client(
         "127.0.0.1:0".parse().unwrap(),
         server_addr.to_string(),
-        "postgres.dstack.local",
+        Some("postgres.dstack.local"),
         kms_ca,
         [pg_app],
         client_resolver,
@@ -1871,6 +1901,30 @@ fn validate_upstream_accepts_valid_and_rejects_malformed() {
             "expected `{invalid}` to be rejected"
         );
     }
+
+    assert_eq!(
+        resolve_client_sni(
+            "1111111111111111111111111111111111111111-5434s.dstack.example:443",
+            None
+        )
+        .unwrap()
+        .as_ref(),
+        "1111111111111111111111111111111111111111-5434s.dstack.example"
+    );
+    assert_eq!(
+        resolve_client_sni("127.0.0.1:5434", Some("postgres.dstack.local"))
+            .unwrap()
+            .as_ref(),
+        "postgres.dstack.local"
+    );
+    assert!(matches!(
+        resolve_client_sni("127.0.0.1:5434", None),
+        Err(ProxyError::InvalidSni { .. })
+    ));
+    assert!(matches!(
+        resolve_client_sni("[::1]:5434", None),
+        Err(ProxyError::InvalidSni { .. })
+    ));
 }
 
 #[tokio::test]

@@ -2504,3 +2504,109 @@ async fn psk_authenticates_matching_peers_supports_rotation_and_rejects_mismatch
         task.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn cross_kms_tunnel_authenticates_with_separate_peer_kms_ca_and_rejects_wrong_ca() {
+    let eth_kms_root = Arc::new(MockCa::new_kms_root("Dstack KMS CA"));
+    let fast_eth_kms_root = Arc::new(MockCa::new_kms_root("Dstack KMS CA"));
+    let eth_kms_ca = eth_kms_root.kms_root_ca();
+    let fast_eth_kms_ca = fast_eth_kms_root.kms_root_ca();
+    let old_app: AppId = POSTGRES_APP.parse().unwrap();
+    let new_app: AppId = API_BLUE_APP.parse().unwrap();
+
+    let old_agent = MockDstackAgent::spawn(Arc::clone(&eth_kms_root), old_app);
+    let new_agent = MockDstackAgent::spawn(Arc::clone(&fast_eth_kms_root), new_app);
+    let shutdown = CancellationToken::new();
+    let (echo_addr, echo_conns) = spawn_echo_server(shutdown.clone()).await;
+    let provider = default_crypto_provider();
+
+    // Each side self-verifies against its own KMS root CA.
+    let (server_resolver, _) = LiveCertResolver::initialize(DstackCertFetcher::new(
+        old_agent.socket_path.clone(),
+        "old-eth".to_owned(),
+        TunnelRole::Server,
+        Duration::from_hours(1),
+        eth_kms_ca.clone(),
+        Arc::clone(&provider),
+    ))
+    .await
+    .unwrap();
+    let (client_resolver, _) = LiveCertResolver::initialize(DstackCertFetcher::new(
+        new_agent.socket_path.clone(),
+        "new-fast-eth".to_owned(),
+        TunnelRole::Client,
+        Duration::from_hours(1),
+        fast_eth_kms_ca.clone(),
+        Arc::clone(&provider),
+    ))
+    .await
+    .unwrap();
+
+    let psk = TunnelPsk::parse("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        .unwrap();
+
+    // Server on eth KMS pins fast-eth KMS CA for incoming peers.
+    let server = BoundTunnel::bind_server(
+        "127.0.0.1:0".parse().unwrap(),
+        echo_addr.to_string(),
+        fast_eth_kms_ca.clone(),
+        [new_app],
+        Arc::clone(&server_resolver),
+        Arc::clone(&provider),
+        Some(psk.clone()),
+        TunnelTuning::default(),
+    )
+    .unwrap();
+    let server_addr = server.local_addr();
+    let server_task = tokio::spawn(server.run(shutdown.clone()));
+
+    // Client on fast-eth KMS pins eth KMS CA for the server -> succeeds.
+    let client_ok = BoundTunnel::bind_client(
+        "127.0.0.1:0".parse().unwrap(),
+        server_addr.to_string(),
+        Some("old.dstack.local"),
+        eth_kms_ca,
+        [old_app],
+        Arc::clone(&client_resolver),
+        Arc::clone(&provider),
+        Some(psk.clone()),
+        TunnelTuning::default(),
+    )
+    .unwrap();
+    let client_ok_addr = client_ok.local_addr();
+    let client_ok_task = tokio::spawn(client_ok.run(shutdown.clone()));
+
+    let mut s = TcpStream::connect(client_ok_addr).await.unwrap();
+    s.write_all(b"cross-kms").await.unwrap();
+    let mut reply = [0_u8; 9];
+    s.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"cross-kms");
+    assert_eq!(echo_conns.load(Ordering::SeqCst), 1);
+
+    // Client pinning the wrong peer CA (its own fast-eth CA instead of eth CA) -> rejected.
+    let client_wrong_ca = BoundTunnel::bind_client(
+        "127.0.0.1:0".parse().unwrap(),
+        server_addr.to_string(),
+        Some("old.dstack.local"),
+        fast_eth_kms_ca,
+        [old_app],
+        client_resolver,
+        provider,
+        Some(psk),
+        TunnelTuning::default(),
+    )
+    .unwrap();
+    let client_wrong_ca_addr = client_wrong_ca.local_addr();
+    let client_wrong_ca_task = tokio::spawn(client_wrong_ca.run(shutdown.clone()));
+
+    let mut s = TcpStream::connect(client_wrong_ca_addr).await.unwrap();
+    let _ = s.write_all(b"nope").await;
+    let mut reply = [0_u8; 4];
+    assert!(s.read_exact(&mut reply).await.is_err());
+    assert_eq!(echo_conns.load(Ordering::SeqCst), 1);
+
+    shutdown.cancel();
+    for task in [server_task, client_ok_task, client_wrong_ca_task] {
+        task.await.unwrap();
+    }
+}

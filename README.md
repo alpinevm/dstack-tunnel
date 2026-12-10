@@ -67,6 +67,10 @@ dstack-tunnel client \
 
 TLS SNI defaults to the hostname in `--upstream`. Pass `--sni <hostname>` only if `--upstream` is an IP address or local port-forward.
 
+### Cross-KMS Tunnels (`--peer-kms-ca`)
+
+When the two CVMs belong to different dstack KMS contracts (e.g. `eth` ↔ `fast-eth`), pass this CVM's own KMS Root CA via `--kms-ca` and the remote peer's KMS Root CA via `--peer-kms-ca`. When omitted, `--peer-kms-ca` defaults to `--kms-ca`.
+
 ### Optional Pre-Shared Key (`--psk`)
 
 For defense-in-depth on top of KMS-attested mTLS, pass `--psk "${TUNNEL_PSK:?}"` with a 64-char hex 32-byte key (`openssl rand -hex 32`) on both `server` and `client`. Immediately after TLS 1.3 mTLS completes (with ALPN mode verification so mismatched sides fail fast with zero upstream dials), both sides derive a per-handshake secret via `export_keying_material` and mutually verify `HMAC-SHA3-256` tags in constant time (the PSK itself never goes on the wire; zero overhead during steady-state relay).

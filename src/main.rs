@@ -75,9 +75,16 @@ struct CommonArgs {
     #[arg(long)]
     upstream: String,
 
-    /// Path to the pinned dstack KMS Root CA PEM file.
+    /// Path to the pinned dstack KMS Root CA PEM file for this CVM's own KMS
+    /// (also used to verify peers unless `--peer-kms-ca` is specified).
     #[arg(long)]
     kms_ca: PathBuf,
+
+    /// Optional path to a separate pinned dstack KMS Root CA PEM file for
+    /// verifying remote peers (for cross-KMS tunnels such as `eth` <->
+    /// `fast-eth`). Defaults to `--kms-ca` when omitted.
+    #[arg(long)]
+    peer_kms_ca: Option<PathBuf>,
 
     /// Optional symmetric pre-shared key(s) (1 or 2 64-char hex keys, comma-
     /// or newline-delimited) for channel-bound `HMAC-SHA3-256` auth on top of
@@ -253,7 +260,19 @@ async fn run(
             common.kms_ca.display()
         )
     })?;
-    let kms_ca = KmsRootCa::from_pem(&kms_ca_pem)?;
+    let local_kms_ca = KmsRootCa::from_pem(&kms_ca_pem)?;
+    let peer_kms_ca = match &common.peer_kms_ca {
+        Some(path) => {
+            let pem = fs::read(path).map_err(|error| {
+                format!(
+                    "failed to read peer KMS CA file `{}`: {error}",
+                    path.display()
+                )
+            })?;
+            KmsRootCa::from_pem(&pem)?
+        }
+        None => local_kms_ca.clone(),
+    };
     let psk = common.psk;
     let psk_keys = psk.as_ref().map_or(0, TunnelPsk::key_count);
     let provider = default_crypto_provider();
@@ -271,7 +290,7 @@ async fn run(
         common.subject,
         role,
         Duration::from_secs(common.cert_ttl_secs),
-        kms_ca.clone(),
+        local_kms_ca,
         Arc::clone(&provider),
     );
     let (resolver, self_app_id) = match LiveCertResolver::initialize_with_retries(
@@ -298,7 +317,7 @@ async fn run(
         TunnelRole::Server => BoundTunnel::bind_server(
             common.listen,
             common.upstream.clone(),
-            kms_ca,
+            peer_kms_ca,
             common.allow_apps.iter().copied(),
             Arc::clone(&resolver),
             provider,
@@ -309,7 +328,7 @@ async fn run(
             common.listen,
             common.upstream.clone(),
             sni.as_deref(),
-            kms_ca,
+            peer_kms_ca,
             common.allow_apps.iter().copied(),
             Arc::clone(&resolver),
             provider,

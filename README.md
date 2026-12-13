@@ -32,8 +32,10 @@ Attested TLS 1.3 mTLS TCP tunnel between [Phala dstack](https://github.com/Dstac
 Pre-built distroless (`nonroot`) container images are published to GHCR on every release:
 
 ```text
-ghcr.io/alpinevm/dstack-tunnel:v0.1.0
+ghcr.io/alpinevm/dstack-tunnel@sha256:a6b5e6330271939b90fdb6e717ff995cd29d4c2e68a3c5a800cb0ce09b8054d2 # v0.1.1
 ```
+
+> **Phala Cloud note:** On CVMs with `DSTACK_DOCKER_USERNAME`/`DSTACK_DOCKER_PASSWORD` configured for `ghcr.io`, always pin by digest only (`repo@sha256:...`, without `:tag` before `@`) — Phala's `pre_launch_script` parses everything before `@` as the repository name, so `repo:v0.1.1@sha256:...` fails pre-launch verification with HTTP 404.
 
 ### Server CVM (`server`)
 
@@ -100,13 +102,16 @@ Run the script below (requires `curl`, `jq`, `openssl`, and Foundry's `cast`) to
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Defaults to Phala's Ethereum mainnet KMS.
+# Defaults to Phala's fast-eth Ethereum mainnet KMS.
+# For legacy Ethereum KMS, override:
+#   KMS_URL=https://kms.dstack-eth-prod4.phala.network
+#   KMS_CONTRACT=0xd343a3f5593b93D8056aB5D60c433622d7D65a80
 # For Base KMS, override:
 #   KMS_URL=https://kms.dstack-base-prod4.phala.network
 #   KMS_CONTRACT=0x2f83172A49584C017F2B256F0FB2Dca14126Ba9C
 #   ETH_RPC=https://base-rpc.publicnode.com
-KMS_URL="${KMS_URL:-https://kms.dstack-eth-prod4.phala.network}"
-KMS_CONTRACT="${KMS_CONTRACT:-0xd343a3f5593b93D8056aB5D60c433622d7D65a80}"
+KMS_URL="${KMS_URL:-https://kms.dstack-fast-prod2.phala.network}"
+KMS_CONTRACT="${KMS_CONTRACT:-0xe9C5ea4D434574a74b56e3F266738dcD3Bd8E72a}"
 ETH_RPC="${ETH_RPC:-https://ethereum-rpc.publicnode.com}"
 OUT="${1:-kms-root-ca.pem}"
 
